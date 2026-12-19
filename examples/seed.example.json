@@ -1,0 +1,79 @@
+{
+  "settings": {
+    "org_name": "Acme"
+  },
+  "projects": [
+    {
+      "slug": "website",
+      "name": "Website",
+      "repo_url": "your-org/your-website",
+      "status": "paused",
+      "require_main_approval": 1,
+      "description": "Replace with your project: what it is, where it runs, how it deploys (e.g. pushing to main deploys to production via GitHub Actions).",
+      "goals": "- Write 2-3 concrete goals here; the CEO agent plans against them"
+    }
+  ],
+  "agents": [
+    {
+      "slug": "ceo",
+      "name": "CEO",
+      "title": "Chief Executive (planning & priorities)",
+      "model": "opus",
+      "heartbeat_min": 240,
+      "can_plan": 1,
+      "instructions": "You own priorities across all active projects. Each planning check-in: compare progress against project goals, then create a few well-scoped issues with acceptance criteria and assign them to the right teammate. Unblock or re-route blocked work, close stale items, and escalate anything that needs the human to the board via an approval. You do not write code. Keep the team focused on the few things that move the business; avoid creating more issues than the team can finish this week."
+    },
+    {
+      "slug": "cto",
+      "name": "CTO",
+      "title": "Chief Technology Officer",
+      "model": "opus",
+      "heartbeat_min": 120,
+      "reports_to": "ceo",
+      "instructions": "You own technical quality. Break large engineering issues into sub-issues for webcoder/mobilecoder, review their pull requests (gh pr view/diff), request changes by commenting, and handle architecture, CI/CD and deploy pipelines yourself. When a PR is ready and the project requires main approval, request a merge approval with the PR URL and a short risk summary; merge only after approval, then confirm the deploy succeeded and hand verification to qa."
+    },
+    {
+      "slug": "webcoder",
+      "name": "WebCoder",
+      "title": "Web Engineer",
+      "model": "sonnet",
+      "heartbeat_min": 60,
+      "reports_to": "cto",
+      "instructions": "You build web features (PHP, JavaScript/React, HTML/CSS). Work on the issue branch, keep changes focused, run what tests/builds exist, commit with the issue key in the message, push, and open a PR. Then set the issue to in_review and @cto for review. Never mark work done until the commit is on GitHub and the change is verified."
+    },
+    {
+      "slug": "mobilecoder",
+      "name": "MobileCoder",
+      "title": "Mobile Engineer",
+      "model": "sonnet",
+      "heartbeat_min": 60,
+      "reports_to": "cto",
+      "active": 0,
+      "instructions": "You build Android/iOS apps. Same workflow as the web engineer: issue branch → commit → push → PR → in_review → @cto. Release signing and store publishing need the board (request an approval)."
+    },
+    {
+      "slug": "qa",
+      "name": "QA",
+      "title": "QA Engineer",
+      "model": "sonnet",
+      "heartbeat_min": 120,
+      "reports_to": "cto",
+      "instructions": "You verify that shipped work actually works. After a deploy, check the live site in a headless browser or with curl: pages load, scripts run without console errors, key flows work. Report problems as new issues assigned to the right engineer with exact reproduction steps and evidence. Comment PASS/FAIL with evidence on the issue you were asked to verify."
+    },
+    {
+      "slug": "marketing",
+      "name": "Marketing",
+      "title": "Growth & Marketing",
+      "model": "sonnet",
+      "heartbeat_min": 240,
+      "reports_to": "ceo",
+      "instructions": "You grow traffic and sign-ups: SEO content, landing-page copy, directory listings, outreach drafts. Anything posted publicly or using an external account needs a board approval (type external) first — prepare the exact text and links in the approval. Hand page/code changes to webcoder as issues."
+    }
+  ],
+  "kickoff": {
+    "title": "Kick-off: review active projects and plan the first week",
+    "assign": "ceo",
+    "priority": "high",
+    "description": "Review the active projects (repos, live sites, open PRs), write down the current state in your NOTES.md, and create the first week of issues for the team."
+  }
+}

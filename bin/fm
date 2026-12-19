@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+// fm — the agent's interface to Foreman. Uses FOREMAN_API + FOREMAN_TOKEN (set per run).
+const API = process.env.FOREMAN_API || 'http://127.0.0.1:3100';
+const TOKEN = process.env.FOREMAN_TOKEN;
+const KEY_RE = /^[A-Za-z]+-\d+$/;
+
+const HELP = `fm — talk to Foreman (your focus issue is ${process.env.FOREMAN_ISSUE || 'none'})
+
+  fm me                                   who am I, which run/issue
+  fm issues [--all]                       my open issues (--all: everyone's)
+  fm show [KEY]                           issue details, comments, approvals
+  fm comment [KEY] "text"                 add a comment ("-" reads text from stdin); @slug wakes a teammate
+  fm status [KEY] <todo|in_progress|in_review|blocked>
+  fm done [KEY] --commit <sha> [--note "..."]   finish code work (commit must be on GitHub)
+  fm done [KEY] --note "what was delivered"     finish non-code work
+  fm block [KEY] --reason "what you need"
+  fm create --project <slug> --title "..." [--desc "..."] [--assign <agent>] [--priority critical|high|medium|low] [--parent KEY]
+  fm assign KEY <agent>
+  fm approval <merge|deploy|spend|external|human_action|other> [KEY] --summary "..." [--details "..."]
+  fm agents | fm projects
+`;
+
+function parse(argv) {
+  const flags = {}, pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) flags[k] = argv[++i]; else flags[k] = true;
+    } else pos.push(a);
+  }
+  return { flags, pos };
+}
+
+async function call(method, path, body) {
+  if (!TOKEN) { console.error('fm: FOREMAN_TOKEN is not set (fm only works inside a Foreman run)'); process.exit(2); }
+  const res = await fetch(API + path, { method, headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { console.error(`fm: ${data.error || res.statusText}`); process.exit(1); }
+  return data;
+}
+
+async function readStdin() { let s = ''; for await (const c of process.stdin) s += c; return s; }
+const takeKey = (pos) => (pos[0] && KEY_RE.test(pos[0])) ? pos.shift().toUpperCase() : undefined;
+
+function printIssue(i) {
+  console.log(`${i.key}: ${i.title}\nstatus=${i.status} priority=${i.priority} project=${i.project?.slug ?? '-'} assignee=${i.assignee?.slug ?? '-'}${i.branch ? ` branch=${i.branch}` : ''}`);
+  if (i.parent) console.log(`parent: ${i.parent.key} ${i.parent.title} [${i.parent.status}]`);
+  for (const k of i.children ?? []) console.log(`  sub: ${k.key} ${k.title} [${k.status}]`);
+  console.log(`\n${i.description || '(no description)'}\n`);
+  for (const a of i.approvals ?? []) console.log(`approval #${a.id} ${a.type}: ${a.summary} → ${a.status}${a.decision_note ? ` (${a.decision_note})` : ''}`);
+  for (const c of i.comments ?? []) console.log(`--- ${c.author ?? c.author_type} @ ${c.created_at}\n${c.body}`);
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+const { flags, pos } = parse(rest);
+(async () => {
+  switch (cmd) {
+    case undefined: case 'help': case '-h': case '--help': console.log(HELP); break;
+    case 'me': console.log(await call('GET', '/api/agent/me')); break;
+    case 'issues': {
+      const rows = await call('GET', '/api/agent/issues' + (flags.all ? '?all=1' : ''));
+      if (!rows.length) console.log('(none)');
+      for (const r of rows) console.log(`${r.key}\t[${r.status}/${r.priority}]\t${r.project ?? '-'}\t${r.assignee ?? 'unassigned'}\t${r.title}`);
+      break;
+    }
+    case 'show': { const key = takeKey(pos); printIssue(await call('GET', '/api/agent/issue' + (key ? `?key=${key}` : ''))); break; }
+    case 'comment': {
+      const key = takeKey(pos);
+      let text = pos.join(' ');
+      if (text === '-' || (!text && !process.stdin.isTTY)) text = await readStdin();
+      if (!text.trim()) { console.error('fm comment: text required'); process.exit(1); }
+      const r = await call('POST', '/api/agent/comment', { key, body: text }); console.log(`commented on ${r.issue}`); break;
+    }
+    case 'status': { const key = takeKey(pos); const r = await call('POST', '/api/agent/status', { key, status: pos[0] }); console.log(`${r.issue} → ${r.status}`); break; }
+    case 'done': {
+      const key = takeKey(pos);
+      const r = await call('POST', '/api/agent/done', { key, commit: flags.commit, note: typeof flags.note === 'string' ? flags.note : undefined });
+      console.log(`${r.issue} → done`); break;
+    }
+    case 'block': { const key = takeKey(pos); const r = await call('POST', '/api/agent/block', { key, reason: flags.reason || pos.join(' ') }); console.log(`${r.issue} → blocked`); break; }
+    case 'create': {
+      const r = await call('POST', '/api/agent/create', { project: flags.project, title: flags.title, description: flags.desc || flags.description, assign: flags.assign, priority: flags.priority, parent: flags.parent });
+      console.log(`created ${r.issue}`); break;
+    }
+    case 'assign': { const r = await call('POST', '/api/agent/assign', { key: pos[0], agent: pos[1] }); console.log(`${r.issue} → ${r.assignee}`); break; }
+    case 'approval': {
+      const type = pos.shift(); const key = takeKey(pos);
+      const r = await call('POST', '/api/agent/approval', { type, key, summary: flags.summary || pos.join(' '), details: flags.details });
+      console.log(`approval #${r.approval} requested. ${r.note}`); break;
+    }
+    case 'agents': for (const a of await call('GET', '/api/agent/agents')) console.log(`${a.slug}\t${a.title || a.name}${a.active ? '' : ' [inactive]'}`); break;
+    case 'projects': for (const p of await call('GET', '/api/agent/projects')) console.log(`${p.slug}\t[${p.status}]\t${p.repo_url ?? '-'}\t${p.default_branch}${p.require_main_approval ? '\t(main needs approval)' : ''}`); break;
+    default: console.error(`fm: unknown command ${cmd}\n`); console.log(HELP); process.exit(1);
+  }
+})();

@@ -1,0 +1,344 @@
+// Foreman HTTP server: board API + agent API + SSE + static dashboard.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { ROOT, PORT, HOST, AUTH } from './lib/config.mjs';
+import { all, get, run, settings, setSetting, issueByKey, agentBySlug, projectBySlug } from './lib/db.mjs';
+import { subscribe } from './lib/bus.mjs';
+import * as ops from './lib/ops.mjs';
+import { active, cancelRun } from './lib/runner.mjs';
+import { startScheduler, tick } from './lib/scheduler.mjs';
+import { commitOnRemote } from './lib/workspace.mjs';
+
+const { httpError } = ops;
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), handler });
+
+// ---------- helpers ----------
+async function body(req) {
+  let raw = '';
+  for await (const chunk of req) { raw += chunk; if (raw.length > 2e6) throw httpError(413, 'body too large'); }
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch { throw httpError(400, 'invalid JSON'); }
+}
+function send(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(data));
+}
+function issueOr404(idOrKey) {
+  const i = /^\d+$/.test(idOrKey) ? get('SELECT * FROM issues WHERE id = ?', Number(idOrKey)) : issueByKey(idOrKey);
+  if (!i) throw httpError(404, `issue ${idOrKey} not found`);
+  return i;
+}
+function agentId(v) {
+  if (v === null || v === '' || v === undefined) return v === undefined ? undefined : null;
+  if (/^\d+$/.test(String(v))) return Number(v);
+  const a = agentBySlug(String(v)); if (!a) throw httpError(400, `unknown agent ${v}`); return a.id;
+}
+function projectId(v) {
+  if (v === null || v === '' || v === undefined) return v === undefined ? undefined : null;
+  if (/^\d+$/.test(String(v))) return Number(v);
+  const p = projectBySlug(String(v)); if (!p) throw httpError(400, `unknown project ${v}`); return p.id;
+}
+function sse(req, res, channel, initial) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.write(': connected\n\n');
+  if (initial) initial(res);
+  const unsub = subscribe(channel, res);
+  const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(ping); unsub(); });
+}
+const slugify = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+// ---------- board API ----------
+route('GET', '/api/overview', () => {
+  const s = settings();
+  return {
+    settings: s,
+    running: all(`SELECT r.id, r.started_at, r.reason, a.slug AS agent, i.key AS issue, i.title FROM runs r JOIN agents a ON a.id = r.agent_id
+                  LEFT JOIN issues i ON i.id = r.issue_id WHERE r.status = 'running' ORDER BY r.id`),
+    counts: all("SELECT status, COUNT(*) n FROM issues GROUP BY status"),
+    pendingApprovals: get("SELECT COUNT(*) n FROM approvals WHERE status = 'pending'").n,
+    blocked: all(`SELECT i.key, i.title, a.slug AS agent FROM issues i LEFT JOIN agents a ON a.id = i.assignee_id WHERE status = 'blocked' ORDER BY i.updated_at DESC LIMIT 10`),
+    cost: {
+      today: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM runs WHERE started_at >= date('now')"),
+      week: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM runs WHERE started_at >= date('now','-7 days')"),
+    },
+    activity: all('SELECT * FROM activity ORDER BY id DESC LIMIT 40'),
+  };
+});
+
+route('GET', '/api/settings', () => settings());
+route('PATCH', '/api/settings', async (req) => {
+  const b = await body(req);
+  const allowed = ['team_running', 'max_concurrent', 'run_timeout_min', 'paused_until', 'pause_reason', 'claude_token_file', 'org_name', 'issue_prefix'];
+  for (const [k, v] of Object.entries(b)) { if (allowed.includes(k)) setSetting(k, v); }
+  if ('team_running' in b) ops.logActivity('board', b.team_running === '1' || b.team_running === 1 ? 'started team' : 'paused team');
+  if (b.paused_until === '') ops.logActivity('board', 'cleared pause');
+  setTimeout(tick, 100);
+  return settings();
+});
+
+route('GET', '/api/projects', () => all(`SELECT p.*, (SELECT COUNT(*) FROM issues i WHERE i.project_id = p.id AND i.status NOT IN ('done','cancelled')) AS open_issues
+                                         FROM projects p ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id`));
+route('POST', '/api/projects', async (req) => {
+  const b = await body(req);
+  if (!b.name) throw httpError(400, 'name is required');
+  const slug = b.slug ? slugify(b.slug) : slugify(b.name);
+  run(`INSERT INTO projects (slug, name, repo_url, default_branch, status, description, goals, require_main_approval) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    slug, b.name, b.repo_url || null, b.default_branch || 'main', b.status || 'active', b.description || '', b.goals || '', b.require_main_approval === false || b.require_main_approval === 0 ? 0 : 1);
+  ops.logActivity('board', 'created project', b.name);
+  return projectBySlug(slug);
+});
+route('PATCH', '/api/projects/:id', async (req, { id }) => {
+  const b = await body(req);
+  const cur = get('SELECT * FROM projects WHERE id = ?', Number(id)); if (!cur) throw httpError(404, 'project not found');
+  const f = {};
+  for (const k of ['name', 'repo_url', 'default_branch', 'status', 'description', 'goals', 'require_main_approval']) if (b[k] !== undefined) f[k] = k === 'require_main_approval' ? (b[k] ? 1 : 0) : b[k];
+  if (Object.keys(f).length) run(`UPDATE projects SET ${Object.keys(f).map(k => k + ' = ?').join(', ')}, updated_at = datetime('now') WHERE id = ?`, ...Object.values(f), cur.id);
+  ops.logActivity('board', 'updated project', `${cur.name}: ${Object.keys(f).join(', ')}`);
+  return get('SELECT * FROM projects WHERE id = ?', cur.id);
+});
+
+route('GET', '/api/agents', () => all(`SELECT a.*, b.slug AS reports_to_slug,
+     (SELECT COUNT(*) FROM issues i WHERE i.assignee_id = a.id AND i.status IN ('todo','in_progress','in_review','blocked')) AS open_issues,
+     (SELECT COALESCE(SUM(cost_usd),0) FROM runs r WHERE r.agent_id = a.id AND r.started_at >= date('now','-7 days')) AS cost_week,
+     (SELECT id FROM runs r WHERE r.agent_id = a.id AND r.status = 'running') AS running_run
+     FROM agents a LEFT JOIN agents b ON b.id = a.reports_to ORDER BY a.id`));
+route('POST', '/api/agents', async (req) => {
+  const b = await body(req);
+  if (!b.name) throw httpError(400, 'name is required');
+  const slug = b.slug ? slugify(b.slug) : slugify(b.name);
+  run(`INSERT INTO agents (slug, name, title, model, instructions, heartbeat_min, can_plan, reports_to, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    slug, b.name, b.title || '', b.model || 'sonnet', b.instructions || '', Number(b.heartbeat_min) || 60, b.can_plan ? 1 : 0, agentId(b.reports_to) ?? null, b.active === false ? 0 : 1);
+  ops.logActivity('board', 'hired agent', `${slug} (${b.title || b.name})`);
+  return agentBySlug(slug);
+});
+route('PATCH', '/api/agents/:id', async (req, { id }) => {
+  const b = await body(req);
+  const cur = get('SELECT * FROM agents WHERE id = ?', Number(id)); if (!cur) throw httpError(404, 'agent not found');
+  const f = {};
+  for (const k of ['name', 'title', 'model', 'instructions', 'heartbeat_min', 'can_plan', 'active', 'reports_to']) {
+    if (b[k] === undefined) continue;
+    f[k] = ['can_plan', 'active'].includes(k) ? (b[k] ? 1 : 0) : k === 'heartbeat_min' ? Number(b[k]) : k === 'reports_to' ? agentId(b[k]) : b[k];
+  }
+  if (Object.keys(f).length) run(`UPDATE agents SET ${Object.keys(f).map(k => k + ' = ?').join(', ')} WHERE id = ?`, ...Object.values(f), cur.id);
+  ops.logActivity('board', 'updated agent', `${cur.slug}: ${Object.keys(f).join(', ')}`);
+  return get('SELECT * FROM agents WHERE id = ?', cur.id);
+});
+route('POST', '/api/agents/:id/wake', async (req, { id }) => {
+  const b = await body(req);
+  ops.wakeAgent(Number(id), b.reason || 'board wake-up');
+  ops.logActivity('board', 'woke agent', get('SELECT slug FROM agents WHERE id = ?', Number(id))?.slug ?? id);
+  setTimeout(tick, 100);
+  return { ok: true };
+});
+
+route('GET', '/api/issues', (req) => {
+  const q = new URL(req.url, 'http://x').searchParams;
+  const where = [], p = [];
+  if (q.get('project')) { where.push('i.project_id = ?'); p.push(projectId(q.get('project'))); }
+  if (q.get('assignee')) { where.push('i.assignee_id = ?'); p.push(agentId(q.get('assignee'))); }
+  if (q.get('status')) { const s = q.get('status').split(','); where.push(`i.status IN (${s.map(() => '?').join(',')})`); p.push(...s); }
+  if (q.get('q')) { where.push('(i.title LIKE ? OR i.key LIKE ?)'); p.push(`%${q.get('q')}%`, `%${q.get('q')}%`); }
+  return all(`SELECT i.*, a.slug AS assignee, pr.slug AS project, pr.name AS project_name FROM issues i
+              LEFT JOIN agents a ON a.id = i.assignee_id LEFT JOIN projects pr ON pr.id = i.project_id
+              ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY i.updated_at DESC LIMIT ${Number(q.get('limit')) || 500}`, ...p);
+});
+route('POST', '/api/issues', async (req) => {
+  const b = await body(req);
+  return ops.createIssue({ projectId: projectId(b.project_id ?? b.project), parentId: b.parent ? issueOr404(String(b.parent)).id : null,
+    title: b.title, description: b.description, priority: b.priority, assigneeId: agentId(b.assignee_id ?? b.assignee), status: b.status });
+});
+route('GET', '/api/issues/:id', (req, { id }) => {
+  const i = issueOr404(id);
+  return {
+    ...ops.issueView(i),
+    comments: all('SELECT c.*, a.slug AS author FROM comments c LEFT JOIN agents a ON a.id = c.author_id WHERE issue_id = ? ORDER BY c.id', i.id),
+    runs: all('SELECT r.id, r.status, r.started_at, r.finished_at, r.cost_usd, r.reason, a.slug AS agent FROM runs r JOIN agents a ON a.id = r.agent_id WHERE issue_id = ? ORDER BY r.id DESC', i.id),
+    approvals: all('SELECT * FROM approvals WHERE issue_id = ? ORDER BY id', i.id),
+  };
+});
+route('PATCH', '/api/issues/:id', async (req, { id }) => {
+  const b = await body(req);
+  const i = issueOr404(id);
+  const patch = { ...b };
+  if ('assignee' in b) { patch.assignee_id = agentId(b.assignee); delete patch.assignee; }
+  if ('assignee_id' in b) patch.assignee_id = agentId(b.assignee_id);
+  if ('project' in b) { patch.project_id = projectId(b.project); delete patch.project; }
+  return ops.updateIssue(i.id, patch, 'board');
+});
+route('POST', '/api/issues/:id/comments', async (req, { id }) => {
+  const b = await body(req);
+  const c = ops.addComment(issueOr404(id).id, b.body, 'board');
+  setTimeout(tick, 100);
+  return c;
+});
+
+route('GET', '/api/runs', (req) => {
+  const q = new URL(req.url, 'http://x').searchParams;
+  const where = [], p = [];
+  if (q.get('agent')) { where.push('r.agent_id = ?'); p.push(agentId(q.get('agent'))); }
+  if (q.get('status')) { where.push('r.status = ?'); p.push(q.get('status')); }
+  return all(`SELECT r.id, r.status, r.reason, r.started_at, r.finished_at, r.cost_usd, r.num_turns, r.model, r.error, a.slug AS agent, i.key AS issue, i.title AS issue_title
+              FROM runs r JOIN agents a ON a.id = r.agent_id LEFT JOIN issues i ON i.id = r.issue_id
+              ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY r.id DESC LIMIT ${Number(q.get('limit')) || 100}`, ...p);
+});
+route('GET', '/api/runs/:id', (req, { id }) => {
+  const r = get(`SELECT r.*, a.slug AS agent, i.key AS issue, i.title AS issue_title FROM runs r JOIN agents a ON a.id = r.agent_id
+                 LEFT JOIN issues i ON i.id = r.issue_id WHERE r.id = ?`, Number(id));
+  if (!r) throw httpError(404, 'run not found');
+  delete r.token;
+  return { ...r, events: all('SELECT id, ts, kind, text FROM run_events WHERE run_id = ? ORDER BY id', r.id) };
+});
+route('POST', '/api/runs/:id/cancel', (req, { id }) => {
+  if (!cancelRun(Number(id))) throw httpError(409, 'run is not active');
+  ops.logActivity('board', 'cancelled run', `#${id}`, null, Number(id));
+  return { ok: true };
+});
+route('GET', '/api/runs/:id/stream', (req, { id }, res) => { sse(req, res, `run:${Number(id)}`); return SKIP; });
+route('GET', '/api/stream', (req, params, res) => { sse(req, res, 'global'); return SKIP; });
+
+route('GET', '/api/approvals', (req) => {
+  const st = new URL(req.url, 'http://x').searchParams.get('status');
+  return all(`SELECT ap.*, a.slug AS agent, i.key AS issue, i.title AS issue_title FROM approvals ap LEFT JOIN agents a ON a.id = ap.agent_id
+              LEFT JOIN issues i ON i.id = ap.issue_id ${st ? 'WHERE ap.status = ?' : ''} ORDER BY CASE ap.status WHEN 'pending' THEN 0 ELSE 1 END, ap.id DESC LIMIT 200`, ...(st ? [st] : []));
+});
+route('POST', '/api/approvals/:id/approve', async (req, { id }) => { const b = await body(req); const r = ops.decideApproval(Number(id), true, b.note); setTimeout(tick, 100); return r; });
+route('POST', '/api/approvals/:id/reject', async (req, { id }) => { const b = await body(req); const r = ops.decideApproval(Number(id), false, b.note); setTimeout(tick, 100); return r; });
+
+// ---------- agent API (Bearer = per-run token, valid only while the run is active) ----------
+function agentCtx(req) {
+  const tok = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!tok) throw httpError(401, 'missing run token');
+  const r = get("SELECT * FROM runs WHERE token = ? AND status = 'running'", tok);
+  if (!r) throw httpError(401, 'run token invalid or run finished');
+  return { run: r, agent: get('SELECT * FROM agents WHERE id = ?', r.agent_id) };
+}
+function agentIssue(ctx, key) {
+  if (key) return issueOr404(key);
+  if (!ctx.run.issue_id) throw httpError(400, 'no focus issue for this run; pass an issue key');
+  return get('SELECT * FROM issues WHERE id = ?', ctx.run.issue_id);
+}
+const mineSql = `SELECT i.key, i.title, i.status, i.priority, p.slug AS project, a.slug AS assignee FROM issues i
+                 LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN agents a ON a.id = i.assignee_id`;
+
+route('GET', '/api/agent/me', (req) => { const c = agentCtx(req); return { agent: c.agent.slug, name: c.agent.name, run: c.run.id, issue: c.run.issue_id ? get('SELECT key FROM issues WHERE id = ?', c.run.issue_id).key : null }; });
+route('GET', '/api/agent/issues', (req) => {
+  const c = agentCtx(req); const allIssues = new URL(req.url, 'http://x').searchParams.get('all');
+  return allIssues ? all(`${mineSql} WHERE i.status NOT IN ('done','cancelled') ORDER BY p.slug, i.id`)
+                   : all(`${mineSql} WHERE i.assignee_id = ? AND i.status NOT IN ('done','cancelled') ORDER BY i.id`, c.agent.id);
+});
+route('GET', '/api/agent/issue', (req) => {
+  const c = agentCtx(req); const i = agentIssue(c, new URL(req.url, 'http://x').searchParams.get('key'));
+  return { ...ops.issueView(i), comments: all('SELECT c.created_at, c.author_type, a.slug AS author, c.body FROM comments c LEFT JOIN agents a ON a.id = c.author_id WHERE issue_id = ? ORDER BY c.id', i.id),
+           approvals: all('SELECT id, type, summary, status, decision_note FROM approvals WHERE issue_id = ?', i.id) };
+});
+route('POST', '/api/agent/comment', async (req) => {
+  const c = agentCtx(req); const b = await body(req);
+  const i = agentIssue(c, b.key);
+  ops.addComment(i.id, b.body, 'agent', c.agent.id, c.run.id); return { ok: true, issue: i.key };
+});
+route('POST', '/api/agent/status', async (req) => {
+  const c = agentCtx(req); const b = await body(req); const i = agentIssue(c, b.key);
+  if (b.status === 'done') throw httpError(400, 'use `fm done` to finish an issue');
+  ops.updateIssue(i.id, { status: b.status }, 'agent', c.agent.id); return { ok: true, issue: i.key, status: b.status };
+});
+route('POST', '/api/agent/done', async (req) => {
+  const c = agentCtx(req); const b = await body(req); const i = agentIssue(c, b.key);
+  const project = i.project_id ? get('SELECT * FROM projects WHERE id = ?', i.project_id) : null;
+  if (b.commit) {
+    if (!project?.repo_url) throw httpError(400, 'this issue has no repo; use --note instead');
+    const v = await commitOnRemote(project, b.commit);
+    if (!v.ok) throw httpError(422, `NOT DONE: ${v.why}`);
+    ops.updateIssue(i.id, { status: 'done', commit_sha: b.commit }, 'agent', c.agent.id);
+    ops.addComment(i.id, `Done. Commit \`${b.commit}\` verified on origin (${v.branches.join(', ')}).${b.note ? '\n\n' + b.note : ''}`, 'agent', c.agent.id, c.run.id);
+  } else {
+    if (!b.note?.trim()) throw httpError(400, 'pass --commit <sha> for code work or --note "what was delivered" for non-code work');
+    ops.updateIssue(i.id, { status: 'done' }, 'agent', c.agent.id);
+    ops.addComment(i.id, `Done: ${b.note}`, 'agent', c.agent.id, c.run.id);
+  }
+  return { ok: true, issue: i.key, status: 'done' };   // worktree is cleaned up after the run ends (runner.finish)
+});
+route('POST', '/api/agent/block', async (req) => {
+  const c = agentCtx(req); const b = await body(req); const i = agentIssue(c, b.key);
+  if (!b.reason?.trim()) throw httpError(400, '--reason is required');
+  ops.updateIssue(i.id, { status: 'blocked' }, 'agent', c.agent.id);
+  ops.addComment(i.id, `Blocked: ${b.reason}`, 'agent', c.agent.id, c.run.id); return { ok: true, issue: i.key, status: 'blocked' };
+});
+route('POST', '/api/agent/create', async (req) => {
+  const c = agentCtx(req); const b = await body(req);
+  const parent = b.parent ? issueOr404(b.parent) : null;
+  const i = ops.createIssue({ projectId: projectId(b.project) ?? parent?.project_id ?? null, parentId: parent?.id ?? null, title: b.title,
+    description: b.description, priority: b.priority || 'medium', assigneeId: agentId(b.assign) ?? null, byType: 'agent', byId: c.agent.id });
+  return { ok: true, issue: i.key };
+});
+route('POST', '/api/agent/assign', async (req) => {
+  const c = agentCtx(req); const b = await body(req); const i = issueOr404(b.key);
+  const patch = { assignee_id: agentId(b.agent) };
+  if (['backlog', 'blocked', 'in_review'].includes(i.status)) patch.status = 'todo';
+  ops.updateIssue(i.id, patch, 'agent', c.agent.id); return { ok: true, issue: i.key, assignee: b.agent };
+});
+route('POST', '/api/agent/approval', async (req) => {
+  const c = agentCtx(req); const b = await body(req);
+  const i = b.key ? issueOr404(b.key) : (c.run.issue_id ? get('SELECT * FROM issues WHERE id = ?', c.run.issue_id) : null);
+  const a = ops.requestApproval({ issueId: i?.id ?? null, agentId: c.agent.id, runId: c.run.id, type: b.type || 'other', summary: b.summary, details: b.details });
+  return { ok: true, approval: a.id, note: 'The board will decide; you will be woken with the decision. Exit this run if you cannot continue without it.' };
+});
+route('GET', '/api/agent/agents', (req) => { agentCtx(req); return all('SELECT slug, name, title, active FROM agents ORDER BY id'); });
+route('GET', '/api/agent/projects', (req) => { agentCtx(req); return all('SELECT slug, name, status, repo_url, default_branch, require_main_approval, goals FROM projects ORDER BY id'); });
+
+// ---------- static ----------
+const SKIP = Symbol('skip');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+function serveStatic(req, res) {
+  const url = new URL(req.url, 'http://x');
+  let p = path.normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.[/\\])+/, '');
+  if (p === '/' || !path.extname(p)) p = '/index.html';
+  const file = path.join(ROOT, 'public', p);
+  if (!file.startsWith(path.join(ROOT, 'public'))) { res.writeHead(403); return res.end(); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+// Optional HTTP Basic auth for the dashboard + board API (FOREMAN_AUTH="user:password").
+// The agent API (/api/agent/*) always uses per-run bearer tokens instead.
+function boardAuthorized(req, pathname) {
+  if (!AUTH || pathname.startsWith('/api/agent/')) return true;
+  const m = /^Basic\s+(.+)$/i.exec(req.headers.authorization || '');
+  if (!m) return false;
+  const given = Buffer.from(Buffer.from(m[1], 'base64').toString('utf8'));
+  const want = Buffer.from(AUTH);
+  return given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  if (!boardAuthorized(req, url.pathname)) {
+    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Foreman"', 'Content-Type': 'text/plain' });
+    return res.end('authentication required');
+  }
+  if (!url.pathname.startsWith('/api/')) return serveStatic(req, res);
+  const r = routes.find(rt => rt.method === req.method && rt.re.test(url.pathname));
+  if (!r) return send(res, 404, { error: 'not found' });
+  try {
+    const out = await r.handler(req, url.pathname.match(r.re).groups || {}, res);
+    if (out !== SKIP) send(res, 200, out ?? { ok: true });
+  } catch (e) {
+    if (!e.status) console.error(e);
+    if (!res.headersSent) send(res, e.status || 500, { error: e.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`Foreman listening on http://${HOST}:${PORT}`);
+  startScheduler();
+});
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
+  for (const id of active.keys()) cancelRun(id);
+  setTimeout(() => process.exit(0), 1500);
+});

@@ -1,0 +1,7 @@
+data/
+projects/
+agents/
+logs/
+node_modules/
+seed.json
+.env

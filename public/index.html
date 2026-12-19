@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foreman</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23d9480f'/><text x='16' y='23' font-size='19' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'>F</text></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#/">Foreman</a>
+  <nav>
+    <a href="#/">Overview</a>
+    <a href="#/board">Board</a>
+    <a href="#/agents">Agents</a>
+    <a href="#/projects">Projects</a>
+    <a href="#/runs">Runs</a>
+    <a href="#/approvals">Approvals <span id="appr-badge" class="badge hidden"></span></a>
+  </nav>
+  <div id="team-state"></div>
+</header>
+<main id="app"><p class="muted">Loading…</p></main>
+<div id="toast" class="hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
