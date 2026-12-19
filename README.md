@@ -27,7 +27,8 @@ You give the team projects and goals. Foreman runs agents (CEO, CTO, engineers, 
 
 - **Projects** have a GitHub repo, a description and goals. Agents only work on issues in *active* projects.
 - **Agents** have a role (instructions), a model (`opus`, `sonnet` or `haiku`) and a heartbeat.
-  - A worker runs when it has assigned work: immediately when assigned an issue, commented on, @mentioned, when a sub-issue finishes or when an approval is decided; otherwise on its heartbeat.
+  - A worker runs immediately when it is assigned an issue, commented on, @mentioned, when a sub-issue finishes or when an approval is decided. That run **focuses on the issue the event is about**, even if it is in review or belongs to a teammate: an approved merge gets merged, and an `@cto please review` gets a review.
+  - Otherwise it runs on its heartbeat. An agent with queued (todo) issues starts the next one a few minutes after its last run (`followup_min`) instead of waiting a whole heartbeat.
   - Agents with **planning** enabled (the CEO by default) also get a planning check-in each heartbeat. There they turn goals into well-scoped, assigned issues.
 - **Runs:** each run is one `claude -p --output-format stream-json` process.
   - It works in a dedicated git worktree on branch `fm/<issue-key>` and resumes the agent's previous Claude session for that issue.
@@ -82,6 +83,7 @@ pm2 start ecosystem.config.cjs && pm2 save
 | `team_running` | `0` | Master switch (the dashboard button) |
 | `max_concurrent` | `2` | Parallel runs |
 | `run_timeout_min` | `45` | Per-run time limit |
+| `followup_min` | `3` | Minutes after an agent's last run before it starts its next queued (todo) issue, instead of waiting for its heartbeat |
 | `claude_token_file` | *(empty)* | File with a `claude setup-token` token. Empty uses the CLI's own login. |
 | `org_name` | `the company` | Used in agent prompts |
 | `issue_prefix` | `FM` | Issue keys like `FM-12` |
