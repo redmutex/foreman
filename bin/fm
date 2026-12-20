@@ -17,6 +17,7 @@ const HELP = `fm — talk to Foreman (your focus issue is ${process.env.FOREMAN_
   fm create --project <slug> --title "..." [--desc "..."] [--assign <agent>] [--priority critical|high|medium|low] [--parent KEY]
   fm assign KEY <agent>
   fm approval <merge|deploy|spend|external|human_action|other> [KEY] --summary "..." [--details "..."]
+                                          merge needs --pr <PR url>; Foreman merges it when the board approves
   fm agents | fm projects
 `;
 
@@ -48,7 +49,7 @@ function printIssue(i) {
   if (i.parent) console.log(`parent: ${i.parent.key} ${i.parent.title} [${i.parent.status}]`);
   for (const k of i.children ?? []) console.log(`  sub: ${k.key} ${k.title} [${k.status}]`);
   console.log(`\n${i.description || '(no description)'}\n`);
-  for (const a of i.approvals ?? []) console.log(`approval #${a.id} ${a.type}: ${a.summary} → ${a.status}${a.decision_note ? ` (${a.decision_note})` : ''}`);
+  for (const a of i.approvals ?? []) { console.log(`approval #${a.id} ${a.type}: ${a.summary} → ${a.status}${a.decision_note ? ` (board: ${a.decision_note})` : ''}`); if (a.merge_result) console.log(`  merge: ${a.merge_result}`); }
   for (const c of i.comments ?? []) console.log(`--- ${c.author ?? c.author_type} @ ${c.created_at}\n${c.body}`);
 }
 
@@ -86,7 +87,7 @@ const { flags, pos } = parse(rest);
     case 'assign': { const r = await call('POST', '/api/agent/assign', { key: pos[0], agent: pos[1] }); console.log(`${r.issue} → ${r.assignee}`); break; }
     case 'approval': {
       const type = pos.shift(); const key = takeKey(pos);
-      const r = await call('POST', '/api/agent/approval', { type, key, summary: flags.summary || pos.join(' '), details: flags.details });
+      const r = await call('POST', '/api/agent/approval', { type, key, summary: flags.summary || pos.join(' '), details: flags.details, pr: flags.pr });
       console.log(`approval #${r.approval} requested. ${r.note}`); break;
     }
     case 'agents': for (const a of await call('GET', '/api/agent/agents')) console.log(`${a.slug}\t${a.title || a.name}${a.active ? '' : ' [inactive]'}`); break;

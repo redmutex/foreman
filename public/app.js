@@ -149,8 +149,7 @@ pages.issue = async ({ id }) => {
       <div class="full row"><button class="primary">Save</button></div></form></div>
     ${i.children.length ? `<h2>Sub-issues</h2><table>${i.children.map(c => `<tr><td><a href="#/issue/${c.key}">${c.key}</a></td><td>${esc(c.title)}</td><td>${st(c.status)}</td>
       <td>${esc(cache.agents.find(a => a.id === c.assignee_id)?.slug ?? '')}</td></tr>`).join('')}</table>` : ''}
-    ${i.approvals.length ? `<h2>Approvals</h2><table>${i.approvals.map(a => `<tr><td>#${a.id}</td><td>${esc(a.type)}</td><td>${md(a.summary)}${a.details ? md(a.details) : ''}</td><td>${st(a.status)}</td>
-      <td>${a.status === 'pending' ? `<button class="good" data-appr="${a.id}" data-ok="1">Approve</button> <button class="bad" data-appr="${a.id}">Reject</button>` : esc(a.decision_note ?? '')}</td></tr>`).join('')}</table>` : ''}
+    ${i.approvals.length ? `<h2>Approvals</h2>${i.approvals.slice().reverse().map(a => approvalCard({ ...a, issue: null })).join('')}` : ''}
     <h2>Conversation</h2>
     <div id="comments">${i.comments.map(c => `<div class="comment ${c.author_type}"><div class="row spread"><span class="who">${esc(c.author_type === 'agent' ? c.author : c.author_type === 'system' ? 'foreman' : 'board (you)')}</span>
       <span class="small muted">${ago(c.created_at)}${c.run_id ? ` · <a href="#/run/${c.run_id}">run #${c.run_id}</a>` : ''}</span></div>${md(c.body)}</div>`).join('') || '<p class="muted">No comments yet.</p>'}</div>
@@ -161,15 +160,104 @@ pages.issue = async ({ id }) => {
       <td>${st(r.status)}</td><td>${ago(r.started_at)}</td><td>${dur(r.started_at, r.finished_at)}</td><td>${money(r.cost_usd)}</td></tr>`).join('')}</table>` : '<p class="muted">No runs yet.</p>'}`;
   $('#edit').onsubmit = async (e) => { e.preventDefault(); await act(() => api('PATCH', '/issues/' + i.key, formData(e.target)), 'Saved'); route(); };
   $('#comment').onsubmit = async (e) => { e.preventDefault(); await act(() => api('POST', `/issues/${i.key}/comments`, formData(e.target)), 'Comment added'); route(); };
-  app.querySelectorAll('[data-appr]').forEach(b => b.onclick = () => decide(b.dataset.appr, !!b.dataset.ok));
+  wireApprovals();
 };
 pages.issue.live = true;
 
-async function decide(id, approve) {
-  const note = prompt(approve ? 'Optional note for the agent:' : 'Why reject? (sent to the agent)') ?? null;
-  if (note === null) return;
-  await act(() => api('POST', `/approvals/${id}/${approve ? 'approve' : 'reject'}`, { note }), approve ? 'Approved — agent woken' : 'Rejected — agent woken');
-  route();
+// ---------------- approvals: review panel + decision form ----------------
+const NEEDS_ANSWER = ['human_action', 'external'];
+function approvalCard(a) {
+  const pending = a.status === 'pending';
+  const isMerge = a.type === 'merge' && (a.pr_url || /github\.com\/[^\s]+\/pull\/\d+/.test(`${a.details} ${a.summary}`));
+  const placeholder = NEEDS_ANSWER.includes(a.type)
+    ? 'Your answer (required to approve): what you did, or the information the agent asked for. It goes to the agent.'
+    : 'Note for the agent (optional to approve, required to reject).';
+  return `<div class="card appr ${pending ? 'pending' : ''}" data-appr-id="${a.id}">
+    <div class="row spread"><div>${pill('', '#' + a.id)} ${pill('t-' + a.type, a.type.replace('_', ' '))} ${st(a.status)}
+      <span class="small muted">by ${esc(a.agent ?? cache.agents.find(x => x.id === a.agent_id)?.slug ?? 'agent')} · ${ago(a.created_at)}</span></div>
+      ${a.issue ? `<a href="#/issue/${a.issue}">${a.issue}</a>` : ''}</div>
+    ${a.issue_title ? `<div class="small muted">${esc(a.issue_title)}</div>` : ''}
+    <div class="appr-summary">${md(a.summary)}</div>
+    ${a.details ? `<details ${pending && !isMerge ? 'open' : ''}><summary>details</summary>${md(a.details)}</details>` : ''}
+    ${isMerge && pending ? `<div class="prbox" data-pr="${a.id}"><span class="muted small">Loading pull request…</span></div>` : ''}
+    ${pending ? `<form class="decide" data-id="${a.id}" data-type="${esc(a.type)}" data-merge="${isMerge && a.pr_url ? 1 : ''}">
+        <textarea name="note" rows="${NEEDS_ANSWER.includes(a.type) ? 4 : 2}" placeholder="${esc(placeholder)}"></textarea>
+        <div class="row" style="margin-top:8px"><button class="good" data-ok="1">${isMerge && a.pr_url ? 'Approve &amp; merge' : 'Approve'}</button><button class="bad">Reject</button>
+        ${isMerge && a.pr_url ? '<span class="small muted">Foreman merges this exact commit, then wakes the agent.</span>' : ''}</div></form>`
+      : `${a.decision_note ? `<div class="answer"><span class="small muted">Board ${a.status === 'rejected' ? '(reason)' : '(answer)'}:</span>${md(a.decision_note)}</div>` : ''}
+         ${a.merge_result ? `<div class="answer ${/^Foreman merged|already merged/.test(a.merge_result) ? 'merge' : 'merge-failed'}"><span class="small muted">Merge:</span>${md(a.merge_result)}</div>` : ''}
+         <div class="small muted">decided ${ago(a.decided_at)}</div>`}
+  </div>`;
+}
+
+function checksLine(p) {
+  if (!p.checks.length) return '<span class="muted">no CI checks</span>';
+  const ok = p.checks.length - p.checksFailed.length - p.checksPending.length;
+  return [ok ? `<span class="ok">✓ ${ok} passed</span>` : '', p.checksFailed.length ? `<span class="bad-t">✗ ${p.checksFailed.length} failed: ${esc(p.checksFailed.join(', '))}</span>` : '',
+    p.checksPending.length ? `<span class="warn-t">… ${p.checksPending.length} running</span>` : ''].filter(Boolean).join(' · ');
+}
+function prHtml(p) {
+  const warn = [];
+  if (p.headChanged) warn.push(`The PR changed after this approval was requested (reviewed <code>${esc(p.requestedHead.slice(0, 7))}</code>, now <code>${esc(p.head.slice(0, 7))}</code>). Approving will <b>not</b> merge it; reject and ask for a new approval.`);
+  if (p.state !== 'OPEN') warn.push(`The PR is already <b>${esc(p.state.toLowerCase())}</b>.`);
+  if (p.mergeable === 'CONFLICTING' || p.mergeState === 'DIRTY') warn.push('The PR has merge conflicts.');
+  if (p.mergeState === 'BEHIND') warn.push('The PR branch is behind its base branch.');
+  if (p.draft) warn.push('The PR is a draft.');
+  if (p.checksFailed.length) warn.push('Some CI checks failed.');
+  return `<div class="row spread"><a href="${esc(p.url)}" target="_blank" rel="noopener"><b>#${p.number}</b> ${esc(p.title)}</a> ${pill('pr-' + p.state.toLowerCase(), p.state.toLowerCase())}</div>
+    <div class="small"><span class="ok">+${p.additions}</span> <span class="bad-t">−${p.deletions}</span> in ${p.changedFiles} file${p.changedFiles === 1 ? '' : 's'} ·
+      <code>${esc(p.base)}</code> ← <code>${esc(p.headBranch)}</code> @ <code>${esc(p.head.slice(0, 7))}</code> · ${checksLine(p)}
+      ${p.reviewDecision ? ` · review: ${esc(p.reviewDecision.toLowerCase().replace('_', ' '))}` : ''}</div>
+    ${warn.map(w => `<div class="warnbox">${w}</div>`).join('')}
+    <details><summary>${p.files.length} changed file${p.files.length === 1 ? '' : 's'}</summary><div class="files">${p.files.map(f =>
+      `<div><code>${esc(f.path)}</code> <span class="ok">+${f.additions}</span> <span class="bad-t">−${f.deletions}</span></div>`).join('')}</div></details>
+    <details class="diff" data-diff="${p.__id}"><summary>View diff</summary><pre class="diffview">Loading…</pre></details>`;
+}
+function diffHtml(text) {
+  return text.split('\n').map(l => {
+    const cls = l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') || l.startsWith('index ') ? 'dh'
+      : l.startsWith('@@') ? 'dhunk' : l.startsWith('+') ? 'dadd' : l.startsWith('-') ? 'ddel' : '';
+    return `<span class="${cls}">${esc(l)}</span>`;
+  }).join('\n');
+}
+const prCache = {};
+function wireApprovals() {
+  app.querySelectorAll('.prbox[data-pr]').forEach(async (box) => {
+    const id = box.dataset.pr;
+    try {
+      const p = await api('GET', `/approvals/${id}/pr`); p.__id = id; prCache[id] = p;
+      box.innerHTML = prHtml(p);
+      const d = box.querySelector('details.diff');
+      d.addEventListener('toggle', async () => {
+        if (!d.open || d.dataset.loaded) return;
+        try { const r = await api('GET', `/approvals/${id}/diff`); d.querySelector('pre').innerHTML = diffHtml(r.diff); d.dataset.loaded = 1; }
+        catch (e) { d.querySelector('pre').textContent = e.message; }
+      });
+    } catch (e) { box.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; }
+  });
+  app.querySelectorAll('form.decide').forEach(form => {
+    form.querySelectorAll('button').forEach(btn => btn.onclick = async (e) => {
+      e.preventDefault();
+      const approve = !!btn.dataset.ok, id = form.dataset.id, type = form.dataset.type;
+      const note = form.note.value.trim();
+      if (!approve && !note) { toast('Write a reason first, so the agent knows what to change.', true); form.note.focus(); return; }
+      if (approve && NEEDS_ANSWER.includes(type) && !note) { toast('Write your answer first: what you did or the information the agent asked for.', true); form.note.focus(); return; }
+      const p = prCache[id];
+      if (approve && form.dataset.merge && p) {
+        const issues = [p.headChanged && 'it changed since the request (it will not be merged)', p.checksFailed.length && 'CI checks failed',
+          p.checksPending.length && 'CI checks are still running', (p.mergeable === 'CONFLICTING' || p.mergeState === 'DIRTY') && 'it has conflicts'].filter(Boolean);
+        if (issues.length && !confirm(`PR #${p.number}: ${issues.join('; ')}. Approve anyway?`)) return;
+      }
+      form.querySelectorAll('button').forEach(b => b.disabled = true);
+      if (approve && form.dataset.merge) btn.textContent = 'Merging…';
+      try {
+        const r = await api('POST', `/approvals/${id}/${approve ? 'approve' : 'reject'}`, { note });
+        if (r.merge) toast(r.merge.ok ? 'Approved and merged. The agent will verify the deploy.' : 'Approved, but the merge failed. The agent was told why.', !r.merge.ok);
+        else toast(approve ? 'Approved. The agent has been woken.' : 'Rejected. The agent has been woken.');
+      } catch (err) { toast(err.message, true); }
+      form.note.value = ''; route();
+    });
+  });
 }
 
 pages.agents = async () => {
@@ -287,13 +375,11 @@ pages.run = async ({ id }) => {
 
 pages.approvals = async () => {
   const list = await api('GET', '/approvals');
+  const pending = list.filter(a => a.status === 'pending'), done = list.filter(a => a.status !== 'pending').slice(0, 60);
   app.innerHTML = `<h1>Approvals</h1>
-    <table><tr><th>#</th><th>Type</th><th>Requested by</th><th>Issue</th><th>Request</th><th>Status</th><th></th></tr>
-    ${list.map(a => `<tr><td>${a.id}</td><td>${esc(a.type)}</td><td>${esc(a.agent)}<div class="small muted">${ago(a.created_at)}</div></td>
-      <td>${a.issue ? `<a href="#/issue/${a.issue}">${a.issue}</a><div class="small muted">${esc(a.issue_title)}</div>` : '—'}</td>
-      <td>${md(a.summary)}${a.details ? `<details><summary>details</summary>${md(a.details)}</details>` : ''}</td><td>${st(a.status)}${a.decision_note ? `<div class="small muted">${esc(a.decision_note)}</div>` : ''}</td>
-      <td>${a.status === 'pending' ? `<button class="good" data-appr="${a.id}" data-ok="1">Approve</button> <button class="bad" data-appr="${a.id}">Reject</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">Nothing to approve.</td></tr>'}</table>`;
-  app.querySelectorAll('[data-appr]').forEach(b => b.onclick = () => decide(b.dataset.appr, !!b.dataset.ok));
+    ${pending.length ? pending.map(approvalCard).join('') : '<p class="muted">Nothing waiting for you.</p>'}
+    ${done.length ? `<h2>Decided</h2>${done.map(approvalCard).join('')}` : ''}`;
+  wireApprovals();
 };
 pages.approvals.live = true;
 
@@ -316,7 +402,8 @@ function liveRefresh() {
     const el = document.activeElement;
     const typing = el && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
     const draft = [...app.querySelectorAll('textarea')].some(t => t.value.trim() && t.defaultValue !== t.value);
-    if (current.live && !typing && !draft && current.page !== 'run') route();
+    const reading = !!app.querySelector('details.diff[open]');
+    if (current.live && !typing && !draft && !reading && current.page !== 'run') route();
   }, 700);
 }
 async function refreshBadge() {

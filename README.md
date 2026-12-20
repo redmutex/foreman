@@ -38,7 +38,8 @@ You give the team projects and goals. Foreman runs agents (CEO, CTO, engineers, 
   - `fm done --commit <sha>` is **rejected unless the commit is on the remote**. No more "done" for work that never left the agent's laptop.
   - 3 failed runs in a row block the issue for you to look at.
   - A Claude usage-limit or auth error **pauses the whole team** until the limit resets, instead of burning retries.
-  - Per-project setting: merging to the default branch needs **board approval**. Agents request it, you approve in the dashboard, and the agent is woken to merge.
+  - Per-project setting: merging to the default branch needs **board approval**. An agent requests it with the PR link; you review the PR (diff, CI, conflicts) right in the dashboard and click *Approve & merge*. **Foreman merges it itself**, pinned to the exact commit you reviewed: if the PR changed after the request, it is not merged. The agent is then woken to verify the deploy.
+  - Requests that need something from you (`human_action`, `external`) can't be approved without your answer, and rejections need a reason. Both go to the agent.
   - Max concurrent runs and a per-run timeout.
 
 ## Requirements
@@ -84,6 +85,7 @@ pm2 start ecosystem.config.cjs && pm2 save
 | `max_concurrent` | `2` | Parallel runs |
 | `run_timeout_min` | `45` | Per-run time limit |
 | `followup_min` | `3` | Minutes after an agent's last run before it starts its next queued (todo) issue, instead of waiting for its heartbeat |
+| `merge_method` | `squash` | How Foreman merges approved PRs: `squash`, `merge` or `rebase` |
 | `claude_token_file` | *(empty)* | File with a `claude setup-token` token. Empty uses the CLI's own login. |
 | `org_name` | `the company` | Used in agent prompts |
 | `issue_prefix` | `FM` | Issue keys like `FM-12` |
@@ -104,7 +106,7 @@ Set them in `seed.json` under `settings`, or with `PATCH /api/settings`.
 - **Agents:** hire, edit roles, models and heartbeats, wake one now.
 - **Projects:** repos, goals, active or paused, whether main needs approval.
 - **Runs:** a live log of every Claude run (assistant text, tool calls, results), with a cancel button.
-- **Approvals:** what the team is waiting on you for.
+- **Approvals:** what the team is waiting on you for. Merge requests show the pull request (files, colored diff, CI checks, conflicts, warnings) and merge on approval; other requests take your answer.
 
 ## Security model: read this
 
@@ -112,7 +114,7 @@ Set them in `seed.json` under `settings`, or with `PATCH /api/settings`.
   - Run Foreman as a dedicated, unprivileged user.
   - Give it only the GitHub access you're comfortable with (a fine-grained token scoped to the repos it manages is ideal).
   - Don't run it on a machine holding secrets you wouldn't hand to an engineer.
-- "Merge to main needs approval" is enforced through the agents' instructions and Foreman's workflow, **not by GitHub permissions**. For a hard guarantee, add branch protection on GitHub.
+- "Merge to main needs approval" is enforced through the agents' instructions and Foreman's workflow, **not by GitHub permissions**: agents push with the same `gh` login Foreman merges with. For a hard guarantee, add branch protection on GitHub.
 - The board API trusts whoever can reach it. Keep the default `127.0.0.1` bind and use `FOREMAN_AUTH` and/or a reverse proxy with auth. Agents run as the same OS user, so they could technically call it too; every action is recorded in the activity log.
 
 ## API
@@ -122,7 +124,7 @@ The board API (JSON) is under `/api`:
 - `projects`, `agents` (including `/agents/:id/wake`);
 - `issues` (including `/issues/:key/comments`);
 - `runs` (including `/runs/:id/stream` for SSE and `/runs/:id/cancel`);
-- `approvals` (`/approvals/:id/approve|reject`);
+- `approvals` (`/approvals/:id/approve|reject`, and `/approvals/:id/pr` and `/approvals/:id/diff` for merge requests);
 - `/api/stream`, a server-sent event feed.
 
 The agent API under `/api/agent/*` is what `fm` uses, with a per-run bearer token.

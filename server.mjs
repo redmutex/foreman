@@ -3,8 +3,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { parsePrUrl, prInfo, prDiff, mergeApprovedPr } from './lib/github.mjs';
 import { ROOT, PORT, HOST, AUTH } from './lib/config.mjs';
-import { all, get, run, settings, setSetting, issueByKey, agentBySlug, projectBySlug } from './lib/db.mjs';
+import { all, get, run, setting, settings, setSetting, issueByKey, agentBySlug, projectBySlug } from './lib/db.mjs';
 import { subscribe } from './lib/bus.mjs';
 import * as ops from './lib/ops.mjs';
 import { active, cancelRun } from './lib/runner.mjs';
@@ -72,8 +73,12 @@ route('GET', '/api/overview', () => {
 route('GET', '/api/settings', () => settings());
 route('PATCH', '/api/settings', async (req) => {
   const b = await body(req);
-  const allowed = ['team_running', 'max_concurrent', 'run_timeout_min', 'paused_until', 'pause_reason', 'claude_token_file', 'org_name', 'issue_prefix'];
-  for (const [k, v] of Object.entries(b)) { if (allowed.includes(k)) setSetting(k, v); }
+  const allowed = ['team_running', 'max_concurrent', 'run_timeout_min', 'paused_until', 'pause_reason', 'claude_token_file', 'org_name', 'issue_prefix', 'followup_min', 'merge_method'];
+  for (const [k, v] of Object.entries(b)) {
+    if (!allowed.includes(k)) continue;
+    if (k === 'merge_method' && !['squash', 'merge', 'rebase'].includes(v)) throw ops.httpError(400, 'merge_method must be squash, merge or rebase');
+    setSetting(k, v);
+  }
   if ('team_running' in b) ops.logActivity('board', b.team_running === '1' || b.team_running === 1 ? 'started team' : 'paused team');
   if (b.paused_until === '') ops.logActivity('board', 'cleared pause');
   setTimeout(tick, 100);
@@ -205,8 +210,36 @@ route('GET', '/api/approvals', (req) => {
   return all(`SELECT ap.*, a.slug AS agent, i.key AS issue, i.title AS issue_title FROM approvals ap LEFT JOIN agents a ON a.id = ap.agent_id
               LEFT JOIN issues i ON i.id = ap.issue_id ${st ? 'WHERE ap.status = ?' : ''} ORDER BY CASE ap.status WHEN 'pending' THEN 0 ELSE 1 END, ap.id DESC LIMIT 200`, ...(st ? [st] : []));
 });
-route('POST', '/api/approvals/:id/approve', async (req, { id }) => { const b = await body(req); const r = ops.decideApproval(Number(id), true, b.note); setTimeout(tick, 100); return r; });
+route('POST', '/api/approvals/:id/approve', async (req, { id }) => {
+  const b = await body(req);
+  const a = get('SELECT * FROM approvals WHERE id = ?', Number(id));
+  ops.checkDecision(a, true, b.note);
+  // Merge approvals: Foreman merges the PR itself (pinned to the reviewed commit) before waking the agent.
+  let mergeResult = null;
+  if (a.type === 'merge' && a.pr_url) mergeResult = await mergeApprovedPr(a.pr_url, a.pr_head, setting('merge_method') || 'squash');
+  const r = ops.decideApproval(Number(id), true, b.note, mergeResult);
+  setTimeout(tick, 100);
+  return { ...r, merge: mergeResult };
+});
 route('POST', '/api/approvals/:id/reject', async (req, { id }) => { const b = await body(req); const r = ops.decideApproval(Number(id), false, b.note); setTimeout(tick, 100); return r; });
+// PR state and diff for merge approvals (dashboard review panel).
+function approvalPr(id) {
+  const a = get('SELECT * FROM approvals WHERE id = ?', Number(id));
+  if (!a) throw httpError(404, 'approval not found');
+  const url = a.pr_url || parsePrUrl(a.details, a.summary);
+  if (!url) throw httpError(404, 'no pull request linked to this approval');
+  return { a, url };
+}
+route('GET', '/api/approvals/:id/pr', async (req, { id }) => {
+  const { a, url } = approvalPr(id);
+  try { const info = await prInfo(url); return { ...info, requestedHead: a.pr_head, headChanged: !!(a.pr_head && info.head !== a.pr_head) }; }
+  catch (e) { throw httpError(502, `could not read ${url} from GitHub: ${String(e.stderr || e.message).trim().slice(0, 300)}`); }
+});
+route('GET', '/api/approvals/:id/diff', async (req, { id }) => {
+  const { url } = approvalPr(id);
+  try { return { url, diff: await prDiff(url) }; }
+  catch (e) { throw httpError(502, `could not get the diff: ${String(e.stderr || e.message).trim().slice(0, 300)}`); }
+});
 
 // ---------- agent API (Bearer = per-run token, valid only while the run is active) ----------
 function agentCtx(req) {
@@ -233,7 +266,7 @@ route('GET', '/api/agent/issues', (req) => {
 route('GET', '/api/agent/issue', (req) => {
   const c = agentCtx(req); const i = agentIssue(c, new URL(req.url, 'http://x').searchParams.get('key'));
   return { ...ops.issueView(i), comments: all('SELECT c.created_at, c.author_type, a.slug AS author, c.body FROM comments c LEFT JOIN agents a ON a.id = c.author_id WHERE issue_id = ? ORDER BY c.id', i.id),
-           approvals: all('SELECT id, type, summary, status, decision_note FROM approvals WHERE issue_id = ?', i.id) };
+           approvals: all('SELECT id, type, summary, status, decision_note, pr_url, merge_result FROM approvals WHERE issue_id = ?', i.id) };
 });
 route('POST', '/api/agent/comment', async (req) => {
   const c = agentCtx(req); const b = await body(req);
@@ -283,8 +316,23 @@ route('POST', '/api/agent/assign', async (req) => {
 route('POST', '/api/agent/approval', async (req) => {
   const c = agentCtx(req); const b = await body(req);
   const i = b.key ? issueOr404(b.key) : (c.run.issue_id ? get('SELECT * FROM issues WHERE id = ?', c.run.issue_id) : null);
-  const a = ops.requestApproval({ issueId: i?.id ?? null, agentId: c.agent.id, runId: c.run.id, type: b.type || 'other', summary: b.summary, details: b.details });
-  return { ok: true, approval: a.id, note: 'The board will decide; you will be woken with the decision. Exit this run if you cannot continue without it.' };
+  const type = b.type || 'other';
+  let prUrl = null, prHead = null;
+  if (type === 'merge') {
+    prUrl = parsePrUrl(b.pr, b.details, b.summary);
+    if (!prUrl) throw httpError(400, 'merge approvals need the pull request: fm approval merge KEY --summary "..." --pr <https://github.com/owner/repo/pull/N>');
+    let info;
+    try { info = await prInfo(prUrl, { fresh: true }); } catch (e) { throw httpError(400, `could not read ${prUrl} from GitHub: ${String(e.stderr || e.message).trim().slice(0, 300)}`); }
+    if (info.state !== 'OPEN') throw httpError(409, `${prUrl} is ${info.state.toLowerCase()}; nothing to approve`);
+    const dup = get("SELECT id FROM approvals WHERE status = 'pending' AND type = 'merge' AND pr_url = ?", prUrl);
+    if (dup) throw httpError(409, `approval #${dup.id} for ${prUrl} is already pending`);
+    prHead = info.head;
+  }
+  const a = ops.requestApproval({ issueId: i?.id ?? null, agentId: c.agent.id, runId: c.run.id, type, summary: b.summary, details: b.details, prUrl, prHead });
+  const note = type === 'merge'
+    ? `The board will review ${prUrl} at commit ${prHead.slice(0, 7)}. If approved, Foreman merges it itself and wakes you with the result. Do not merge it yourself, and don't push to it while waiting (a new commit voids the approval). Exit this run now.`
+    : 'The board will decide; you will be woken with the decision and any answer. Exit this run if you cannot continue without it.';
+  return { ok: true, approval: a.id, note };
 });
 route('GET', '/api/agent/agents', (req) => { agentCtx(req); return all('SELECT slug, name, title, active FROM agents ORDER BY id'); });
 route('GET', '/api/agent/projects', (req) => { agentCtx(req); return all('SELECT slug, name, status, repo_url, default_branch, require_main_approval, goals FROM projects ORDER BY id'); });
