@@ -1,6 +1,6 @@
 {
   "name": "foreman-agents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Self-hosted manager for an autonomous team of Claude Code agents: roles, heartbeats, issues, approvals and a live web dashboard. Zero dependencies.",
   "type": "module",
   "private": true,
@@ -12,7 +12,8 @@
   "keywords": ["claude", "claude-code", "ai-agents", "autonomous-agents", "agent-orchestration", "self-hosted"],
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.mjs",
-    "seed": "node --disable-warning=ExperimentalWarning seed.mjs"
+    "seed": "node --disable-warning=ExperimentalWarning seed.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-timeout=60000 test/*.test.mjs"
   },
   "engines": { "node": ">=22.13" }
 }

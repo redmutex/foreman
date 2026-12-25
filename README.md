@@ -77,20 +77,25 @@ pm2 start ecosystem.config.cjs && pm2 save
 | `FOREMAN_AUTH` | *(empty)* | `user:password` enables HTTP Basic auth on the dashboard and board API |
 | `CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
 
-**Settings in the database:**
+**Everything else is on the dashboard's Settings page** and applies right away, without a restart:
 
-| Setting | Default | |
-|---|---|---|
-| `team_running` | `0` | Master switch (the dashboard button) |
-| `max_concurrent` | `2` | Parallel runs |
-| `run_timeout_min` | `45` | Per-run time limit |
-| `followup_min` | `3` | Minutes after an agent's last run before it starts its next queued (todo) issue, instead of waiting for its heartbeat |
-| `merge_method` | `squash` | How Foreman merges approved PRs: `squash`, `merge` or `rebase` |
-| `claude_token_file` | *(empty)* | File with a `claude setup-token` token. Empty uses the CLI's own login. |
-| `org_name` | `the company` | Used in agent prompts |
-| `issue_prefix` | `FM` | Issue keys like `FM-12` |
+| Group | What you can set |
+|---|---|
+| General | Organization name, issue prefix, time zone, dashboard address (for links in notifications) |
+| Scheduling | Parallel runs, run time limit, pause between queued issues, failures before an issue is blocked, working hours and days |
+| Spending limits | Team per day, team per week (from Monday), single run |
+| Claude | Token file, model for new agents, fallback model, effort, when to start a fresh session |
+| Team rules | Rules for every agent, how many comments a run starts with |
+| Merging | Merge method, require passing checks, delete the branch after merging |
+| Notifications | Which events, webhook address and type (ntfy, Slack, Discord, JSON) |
+| Housekeeping | How long to keep run logs |
 
-Set them in `seed.json` under `settings`, or with `PATCH /api/settings`.
+- **Per agent:** model, effort, heartbeat, daily limit, run time limit, blocked tools, role instructions.
+- **Per project:** goals, how to work in the project, merge method, whether merging needs approval.
+- **Fresh sessions:** an agent continues its earlier Claude session on an issue until it passes 150k tokens, then starts a new one. The issue thread and the agent's `NOTES.md` carry over. Long sessions make every run cost more, so raise this with care.
+- **Spending limits** stop new runs from starting; runs in progress finish, so the total can end up slightly over. Amounts are the API-equivalent cost Claude Code reports, which on a subscription is a measure of usage, not a bill.
+- **As code:** settings can also go in `seed.json` under `settings`, or through `PATCH /api/settings`. The keys, defaults and limits are listed in [`lib/settings.mjs`](lib/settings.mjs).
+- **Backup:** *Settings → Download configuration* exports settings, projects, agents and recurring issues. Restore it on a new installation with `npm run seed -- foreman-config.json`.
 
 **Data** lives next to the code (all git-ignored):
 - `data/foreman.db`: SQLite;
@@ -105,6 +110,9 @@ Set them in `seed.json` under `settings`, or with `PATCH /api/settings`.
 - **Issue:** the thread between agents and you. Comment as the board (wakes the assignee), change status or assignee, approve.
 - **Agents:** hire, edit roles, models and heartbeats, wake one now.
 - **Projects:** repos, goals, active or paused, whether main needs approval.
+- **Recurring:** issues created on a schedule (daily, Monday to Friday, weekly, monthly), skipped while the previous one is still open.
+- **Usage:** cost and runs by agent, project, issue and day.
+- **Settings:** see [Configuration](#configuration). Includes a setup check for Claude, Git and GitHub.
 - **Runs:** a live log of every Claude run (assistant text, tool calls, results), with a cancel button.
 - **Approvals:** what the team is waiting on you for. Merge requests show the pull request (files, colored diff, CI checks, conflicts, warnings) and merge on approval; other requests take your answer.
 
@@ -115,6 +123,11 @@ The dashboard is a progressive web app, so it can run in its own window with its
 - The app icon shows the number of pending approvals where the browser supports badges.
 - Browsers only allow installing from `https://` or from `localhost`, so put remote servers behind an HTTPS reverse proxy. HTTP Basic auth works; the app asks for the login when it needs it.
 - It needs a connection to the server. Offline you get a page that reloads itself once Foreman is reachable again.
+
+### Notifications
+
+- **Desktop:** turn them on under *Settings → Notifications*, per browser. They appear while Foreman is open but not in front; clicking one opens the issue or approval.
+- **Webhook:** reaches you when Foreman is closed, for example on your phone through the ntfy app. Issue titles and summaries are sent to that service, so use a private topic or channel.
 
 ## Security model: read this
 
@@ -128,7 +141,8 @@ The dashboard is a progressive web app, so it can run in its own window with its
 ## API
 
 The board API (JSON) is under `/api`:
-- `overview`, `settings`;
+- `overview`, `settings` (and `/settings/schema`), `usage`, `check`, `export`;
+- `schedules` (recurring issues, including `/schedules/:id/run`);
 - `projects`, `agents` (including `/agents/:id/wake`);
 - `issues` (including `/issues/:key/comments`);
 - `runs` (including `/runs/:id/stream` for SSE and `/runs/:id/cancel`);
@@ -136,6 +150,10 @@ The board API (JSON) is under `/api`:
 - `/api/stream`, a server-sent event feed.
 
 The agent API under `/api/agent/*` is what `fm` uses, with a per-run bearer token.
+
+## Tests
+
+`npm test` runs Foreman from temporary copies with stand-ins for `claude` and `gh`, so it costs nothing and doesn't touch GitHub.
 
 ## License
 

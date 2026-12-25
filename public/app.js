@@ -5,7 +5,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<'
 const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done'];
 const ALL_STATUSES = [...STATUSES, 'cancelled'];
 const PRIORITIES = ['critical', 'high', 'medium', 'low'];
-const MODELS = ['opus', 'sonnet', 'haiku'];
+const EFFORTS = [['', 'team default'], 'low', 'medium', 'high', 'xhigh', 'max'];
 let cache = { agents: [], projects: [], settings: {} };
 let current = { page: null, live: false, cleanup: null };
 
@@ -55,8 +55,10 @@ function renderTeamState() {
   const s = cache.settings;
   const paused = s.paused_until && new Date(s.paused_until) > new Date();
   const on = s.team_running === '1';
-  $('#team-state').innerHTML = `<span class="switch"><span class="dot ${on ? (paused ? 'paused' : 'on') : ''}"></span>
-    <span class="small">${on ? (paused ? 'Paused (limit)' : 'Team running') : 'Team stopped'}</span></span>
+  const waiting = on && (paused || s.gate);
+  const label = !on ? 'Team stopped' : paused ? 'Paused (Claude)' : s.gate ? { hours: 'Outside working hours', budget: 'Spending limit reached' }[s.gate.kind] : 'Team running';
+  $('#team-state').innerHTML = `<span class="switch"><span class="dot ${on ? (waiting ? 'paused' : 'on') : ''}"></span>
+    <span class="small">${label}</span></span>
     <button class="${on ? '' : 'primary'}" id="team-toggle">${on ? 'Stop team' : 'Start team'}</button>`;
   $('#team-toggle').onclick = async () => {
     cache.settings = await act(() => api('PATCH', '/settings', { team_running: on ? '0' : '1' }), on ? 'Team stopped — running runs finish, no new ones start' : 'Team started');
@@ -74,13 +76,14 @@ pages.overview = async () => {
   app.innerHTML = `
     ${s.team_running !== '1' ? `<div class="banner off">The team is <b>stopped</b>: no agent runs start until you press <b>Start team</b>. Runs use your Claude subscription.</div>` : ''}
     ${paused ? `<div class="banner">Paused until <b>${new Date(s.paused_until).toLocaleString()}</b> — ${esc(s.pause_reason)} <button id="unpause">Resume now</button></div>` : ''}
+    ${s.team_running === '1' && !paused && s.gate ? `<div class="banner">${esc(s.gate.reason)}. No new runs start${s.gate.until ? ` until <b>${new Date(s.gate.until).toLocaleString()}</b>` : ''}. <a href="#/settings">Settings</a></div>` : ''}
     <div class="grid">
       <div class="card"><div class="muted small">Running now</div><div class="stat">${o.running.length} <span class="muted small">/ ${esc(s.max_concurrent)} max</span></div></div>
       <div class="card"><div class="muted small">Open issues</div><div class="stat">${count('todo') + count('in_progress') + count('in_review') + count('backlog')}</div>
         <div class="small muted">${count('in_progress')} in progress · ${count('in_review')} in review · ${count('blocked')} blocked</div></div>
       <div class="card"><div class="muted small">Pending approvals</div><div class="stat">${o.pendingApprovals ? `<a href="#/approvals">${o.pendingApprovals}</a>` : 0}</div></div>
-      <div class="card"><div class="muted small">Usage (API-equivalent)</div><div class="stat">${money(o.cost.today.c)}</div>
-        <div class="small muted">${o.cost.today.n} runs today · ${money(o.cost.week.c)} / ${o.cost.week.n} runs this week</div></div>
+      <div class="card"><div class="muted small">Usage (API-equivalent)</div><div class="stat"><a href="#/usage">${money(o.cost.today.c)}</a> <span class="muted small">today${+s.daily_budget ? ` of ${money(s.daily_budget)}` : ''}</span></div>
+        <div class="small muted">${o.cost.today.n} runs today · ${money(o.cost.week.c)}${+s.weekly_budget ? ` of ${money(s.weekly_budget)}` : ''} since Monday (${o.cost.week.n} runs)</div></div>
     </div>
     <h2>Running</h2>
     ${o.running.length ? `<table><tr><th>Run</th><th>Agent</th><th>Issue</th><th>Reason</th><th>For</th></tr>${o.running.map(r => `
@@ -96,11 +99,12 @@ pages.overview.live = true;
 
 pages.board = async (params) => {
   const q = new URLSearchParams(params.query || '');
-  const qs = new URLSearchParams(); if (q.get('project')) qs.set('project', q.get('project')); if (q.get('assignee')) qs.set('assignee', q.get('assignee'));
+  const qs = new URLSearchParams(); if (q.get('project')) qs.set('project', q.get('project')); if (q.get('assignee')) qs.set('assignee', q.get('assignee')); if (q.get('q')) qs.set('q', q.get('q'));
   const issues = await api('GET', '/issues?' + qs);
   const showNew = q.get('new') === '1';
   app.innerHTML = `
     <div class="row spread"><h1>Board</h1><div class="row">
+      <input id="f-q" type="search" placeholder="Search issues" value="${esc(q.get('q') ?? '')}" style="width:170px">
       <select id="f-project" style="width:auto">${projectOpts(q.get('project'), 'All projects')}</select>
       <select id="f-assignee" style="width:auto">${agentOpts(q.get('assignee'), 'Everyone')}</select>
       <button class="primary" id="new-btn">New issue</button></div></div>
@@ -117,8 +121,8 @@ pages.board = async (params) => {
       ${issues.filter(i => i.status === s).slice(0, s === 'done' ? 25 : 200).map(i => `<a class="icard" href="#/issue/${i.key}">
         <div class="row spread"><span class="k">${i.key}${i.project ? ' · ' + esc(i.project_name) : ''}</span>${pr(i.priority)}</div>
         <div>${esc(i.title)}</div><div class="k">${esc(i.assignee ?? 'unassigned')} · ${ago(i.updated_at)}</div></a>`).join('')}</div>`).join('')}</div>`;
-  const nav = () => { const p = new URLSearchParams(); if ($('#f-project').value) p.set('project', $('#f-project').value); if ($('#f-assignee').value) p.set('assignee', $('#f-assignee').value); location.hash = '#/board' + (p.toString() ? '?' + p : ''); };
-  $('#f-project').onchange = nav; $('#f-assignee').onchange = nav;
+  const nav = () => { const p = new URLSearchParams(); if ($('#f-project').value) p.set('project', $('#f-project').value); if ($('#f-assignee').value) p.set('assignee', $('#f-assignee').value); if ($('#f-q').value.trim()) p.set('q', $('#f-q').value.trim()); location.hash = '#/board' + (p.toString() ? '?' + p : ''); };
+  $('#f-project').onchange = nav; $('#f-assignee').onchange = nav; $('#f-q').onchange = nav;
   $('#new-btn').onclick = () => $('#new-issue').classList.toggle('hidden');
   $('#new-issue').onsubmit = async (e) => {
     e.preventDefault();
@@ -265,9 +269,9 @@ pages.agents = async () => {
   app.innerHTML = `<div class="row spread"><h1>Agents</h1><a class="btn" href="#/agent/new">Hire agent</a></div>
     <table><tr><th>Agent</th><th>Model</th><th>Heartbeat</th><th>Open issues</th><th>Last run</th><th>7-day usage</th><th>State</th><th></th></tr>
     ${cache.agents.map(a => `<tr><td><a href="#/agent/${a.slug}"><b>${esc(a.name)}</b></a> <span class="muted">${esc(a.slug)}</span><div class="small muted">${esc(a.title)}${a.reports_to_slug ? ' · reports to ' + esc(a.reports_to_slug) : ''}</div></td>
-      <td>${esc(a.model)}</td><td>${a.heartbeat_min}m${a.can_plan ? ' <span class="pill">plans</span>' : ''}</td><td><a href="#/board?assignee=${a.id}">${a.open_issues}</a></td>
-      <td>${ago(a.last_run_at)}</td><td>${money(a.cost_week)}</td>
-      <td>${a.running_run ? `<a href="#/run/${a.running_run}">${st('running')}</a>` : a.active ? (a.wake_requested ? pill('s-todo', 'woken') : pill('s-done', 'idle')) : pill('s-cancelled', 'inactive')}</td>
+      <td>${esc(a.model)}${a.effort ? `<div class="small muted">${esc(a.effort)} effort</div>` : ''}</td><td>${a.heartbeat_min}m${a.can_plan ? ' <span class="pill">plans</span>' : ''}</td><td><a href="#/board?assignee=${a.id}">${a.open_issues}</a></td>
+      <td>${ago(a.last_run_at)}</td><td>${money(a.cost_week)}${a.daily_budget ? `<div class="small ${a.cost_today >= a.daily_budget ? 'warn-t' : 'muted'}">${money(a.cost_today)} of ${money(a.daily_budget)} today</div>` : ''}</td>
+      <td>${a.running_run ? `<a href="#/run/${a.running_run}">${st('running')}</a>` : a.active && a.daily_budget && a.cost_today >= a.daily_budget ? pill('warn-t', 'daily limit reached') : a.active ? (a.wake_requested ? pill('s-todo', 'woken') : pill('s-done', 'idle')) : pill('s-cancelled', 'inactive')}</td>
       <td>${a.active ? `<button data-wake="${a.id}">Wake</button>` : ''}</td></tr>`).join('')}</table>
     <p class="small muted">Workers run when they have assigned work (woken immediately on assignment/comments, otherwise on their heartbeat). Agents marked “plans” also get a planning check-in each heartbeat.</p>`;
   app.querySelectorAll('[data-wake]').forEach(b => b.onclick = async () => { await act(() => api('POST', `/agents/${b.dataset.wake}/wake`, {}), 'Woken — runs when a slot is free (team must be running)'); route(); });
@@ -277,15 +281,19 @@ pages.agents.live = true;
 pages.agent = async ({ id }) => {
   await loadCache();
   const isNew = id === 'new';
-  const a = isNew ? { name: '', slug: '', title: '', model: 'sonnet', heartbeat_min: 60, can_plan: 0, active: 1, instructions: '', reports_to: null } : cache.agents.find(x => x.slug === id);
+  const a = isNew ? { name: '', slug: '', title: '', model: cache.settings.default_model, effort: '', daily_budget: 0, run_timeout_min: 0, disallowed_tools: '', heartbeat_min: 60, can_plan: 0, active: 1, instructions: '', reports_to: null } : cache.agents.find(x => x.slug === id);
   if (!a) { app.innerHTML = '<p>Agent not found.</p>'; return; }
   app.innerHTML = `<h1>${isNew ? 'Hire agent' : esc(a.name)}</h1>
     <form id="f" class="card"><div class="form">
       <div><label>Name</label><input name="name" value="${esc(a.name)}" required></div>
       ${isNew ? `<div><label>Slug (used for @mentions)</label><input name="slug" placeholder="auto from name"></div>` : `<div><label>Slug</label><input value="${esc(a.slug)}" disabled></div>`}
       <div><label>Title</label><input name="title" value="${esc(a.title)}"></div>
-      <div><label>Model</label><select name="model">${opts([...new Set([...MODELS, a.model])], a.model)}</select></div>
-      <div><label>Heartbeat (minutes)</label><input name="heartbeat_min" type="number" min="5" value="${a.heartbeat_min}"></div>
+      <div><label>Model</label><input name="model" list="models" value="${esc(a.model)}" required></div>
+      <div><label>Effort</label><select name="effort">${opts(EFFORTS, a.effort)}</select></div>
+      <div><label>Heartbeat (minutes)</label><input name="heartbeat_min" type="number" min="1" value="${a.heartbeat_min}"></div>
+      <div><label>Daily limit ($, 0 = none)</label><input name="daily_budget" type="number" min="0" step="0.01" value="${a.daily_budget}"></div>
+      <div><label>Run time limit (minutes, 0 = team default)</label><input name="run_timeout_min" type="number" min="0" max="720" value="${a.run_timeout_min}"></div>
+      <div><label>Blocked tools (Claude Code names)</label><input name="disallowed_tools" value="${esc(a.disallowed_tools)}" placeholder="WebSearch, Bash(rm *)"></div>
       <div><label>Reports to</label><select name="reports_to">${opts(cache.agents.filter(x => x.id !== a.id).map(x => [x.id, x.slug]), a.reports_to, 'nobody (board)')}</select></div>
       <div><label>Planning check-ins</label><select name="can_plan">${opts([[1, 'yes — plans on each heartbeat'], [0, 'no — only works assigned issues']], a.can_plan)}</select></div>
       <div><label>Active</label><select name="active">${opts([[1, 'active'], [0, 'inactive']], a.active)}</select></div>
@@ -313,7 +321,7 @@ pages.projects = async () => {
 pages.project = async ({ id }) => {
   await loadCache();
   const isNew = id === 'new';
-  const p = isNew ? { name: '', repo_url: '', default_branch: 'main', status: 'active', description: '', goals: '', require_main_approval: 1 } : cache.projects.find(x => x.slug === id);
+  const p = isNew ? { name: '', repo_url: '', default_branch: 'main', status: 'active', description: '', goals: '', instructions: '', merge_method: '', require_main_approval: 1 } : cache.projects.find(x => x.slug === id);
   if (!p) { app.innerHTML = '<p>Project not found.</p>'; return; }
   app.innerHTML = `<h1>${isNew ? 'New project' : esc(p.name)}</h1>
     <form id="f" class="card"><div class="form">
@@ -322,8 +330,10 @@ pages.project = async ({ id }) => {
       <div><label>Default branch</label><input name="default_branch" value="${esc(p.default_branch)}"></div>
       <div><label>Status</label><select name="status">${opts(['active', 'paused', 'archived'], p.status)}</select></div>
       <div><label>Merging to default branch</label><select name="require_main_approval">${opts([[1, 'needs board approval'], [0, 'team may merge']], p.require_main_approval)}</select></div>
+      <div><label>Merge method</label><select name="merge_method">${opts([['', 'team default'], 'squash', 'merge', 'rebase'], p.merge_method)}</select></div>
       <div class="full"><label>Description (what it is, where it runs, how it deploys)</label><textarea name="description">${esc(p.description)}</textarea></div>
       <div class="full"><label>Goals (the CEO plans against these)</label><textarea name="goals">${esc(p.goals)}</textarea></div>
+      <div class="full"><label>How to work in this project (rules for every agent working on it)</label><textarea name="instructions">${esc(p.instructions)}</textarea></div>
     </div><div class="row" style="margin-top:10px"><button class="primary">${isNew ? 'Create' : 'Save'}</button>
     ${isNew ? '' : `<a href="#/board?project=${p.id}">Issues</a>`}</div></form>`;
   $('#f').onsubmit = async (e) => {
@@ -383,8 +393,158 @@ pages.approvals = async () => {
 };
 pages.approvals.live = true;
 
+// ---------------- recurring issues ----------------
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const repeats = (s) => ({ daily: 'Every day', weekdays: 'Monday to Friday', weekly: `Every ${DAY_NAMES[s.dow]}`, monthly: `Monthly on day ${s.dom}` }[s.freq] + ` at ${s.at}`);
+const sqlDate = (t) => new Date(t.replace(' ', 'T') + 'Z');
+
+pages.recurring = async ({ id }) => {
+  await loadCache();
+  const { list, timezone } = await api('GET', '/schedules');
+  if (!id) {
+    app.innerHTML = `<div class="row spread"><h1>Recurring issues</h1><a class="btn" href="#/recurring/new">New recurring issue</a></div>
+      ${list.length ? `<table><tr><th>Issue</th><th>Repeats</th><th>Assignee</th><th>Next</th><th>Last</th><th></th></tr>${list.map(s => `<tr>
+        <td><a href="#/recurring/${s.id}"><b>${esc(s.title)}</b></a><div class="small muted">${esc(s.project ?? 'no project')}</div></td><td>${repeats(s)}</td><td>${esc(s.assignee ?? 'unassigned')}</td>
+        <td>${!s.active ? pill('s-backlog', 'off') : s.project_status && s.project_status !== 'active' ? pill('s-backlog', 'project ' + s.project_status) : sqlDate(s.next_run_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</td>
+        <td>${s.last_issue ? `<a href="#/issue/${s.last_issue}">${s.last_issue}</a> ${st(s.last_status)}` : '—'}</td><td><button data-fire="${s.id}">Create now</button></td></tr>`).join('')}</table>` : '<p class="muted">None yet. Use these for routine work, like a weekly dependency review or a Monday report.</p>'}
+      <p class="small muted">Issues are created while the team is running. Times are in ${esc(timezone)}.</p>`;
+    app.querySelectorAll('[data-fire]').forEach(b => b.onclick = async () => { const i = await act(() => api('POST', `/schedules/${b.dataset.fire}/run`), 'Issue created'); location.hash = '#/issue/' + i.key; });
+    return;
+  }
+  const isNew = id === 'new';
+  const s = isNew ? { title: '', description: '', priority: 'medium', freq: 'weekly', at: '09:00', dow: 1, dom: 1, skip_if_open: 1, active: 1 } : list.find(x => String(x.id) === id);
+  if (!s) { app.innerHTML = '<p>Recurring issue not found.</p>'; return; }
+  app.innerHTML = `<h1>${isNew ? 'New recurring issue' : esc(s.title)}</h1>
+    <form id="f" class="card"><div class="form">
+      <div class="full"><label>Title</label><input name="title" value="${esc(s.title)}" required></div>
+      <div><label>Repeats</label><select name="freq">${opts([['daily', 'every day'], ['weekdays', 'Monday to Friday'], ['weekly', 'every week'], ['monthly', 'every month']], s.freq)}</select></div>
+      <div data-for="weekly"><label>Day</label><select name="dow">${opts([1, 2, 3, 4, 5, 6, 0].map(d => [d, DAY_NAMES[d]]), s.dow)}</select></div>
+      <div data-for="monthly"><label>Day of the month (1 to 28)</label><input name="dom" type="number" min="1" max="28" value="${s.dom}"></div>
+      <div><label>Time (${esc(timezone)})</label><input name="at" type="time" value="${s.at}" required></div>
+      <div><label>Project</label><select name="project_id">${projectOpts(s.project_id)}</select></div>
+      <div><label>Assignee</label><select name="assignee_id">${agentOpts(s.assignee_id)}</select></div>
+      <div><label>Priority</label><select name="priority">${opts(PRIORITIES, s.priority)}</select></div>
+      <div><label>If the previous one is still open</label><select name="skip_if_open">${opts([[1, 'skip this time'], [0, 'create another']], s.skip_if_open)}</select></div>
+      <div><label>State</label><select name="active">${opts([[1, 'on'], [0, 'off']], s.active)}</select></div>
+      <div class="full"><label>Description / acceptance criteria</label><textarea name="description">${esc(s.description)}</textarea></div>
+    </div><div class="row" style="margin-top:10px"><button class="primary">${isNew ? 'Create' : 'Save'}</button>${isNew ? '' : '<button type="button" class="bad" id="del">Delete</button>'}</div></form>`;
+  const f = $('#f'), show = () => f.querySelectorAll('[data-for]').forEach(d => d.classList.toggle('hidden', d.dataset.for !== f.freq.value));
+  f.freq.onchange = show; show();
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const d = formData(f); d.skip_if_open = d.skip_if_open === '1'; d.active = d.active === '1';
+    await act(() => isNew ? api('POST', '/schedules', d) : api('PATCH', '/schedules/' + s.id, d), 'Saved'); location.hash = '#/recurring';
+  };
+  $('#del')?.addEventListener('click', async () => { if (!confirm('Delete this recurring issue? Issues it already created stay.')) return; await act(() => api('DELETE', '/schedules/' + s.id), 'Deleted'); location.hash = '#/recurring'; });
+};
+
+// ---------------- usage ----------------
+pages.usage = async (params) => {
+  const days = new URLSearchParams(params.query || '').get('days') || '7';
+  const u = await api('GET', '/usage?days=' + encodeURIComponent(days));
+  const share = (c) => u.total.cost ? `${Math.round(c / u.total.cost * 100)}%` : '—';
+  const table = (head, rows, first) => rows.length ? `<table class="nums"><tr><th>${head}</th><th>Runs</th><th>Failed</th><th>Usage</th><th>Share</th><th>Per run</th></tr>${rows.map(r => `<tr><td>${first(r)}</td><td>${r.runs}</td><td>${r.failed || ''}</td><td>${money(r.cost)}</td><td>${share(r.cost)}</td><td>${money(r.cost / r.runs)}</td></tr>`).join('')}</table>` : '<p class="muted">No runs in this period.</p>';
+  app.innerHTML = `<div class="row spread"><h1>Usage</h1><select id="f-days" style="width:auto">${opts([[1, 'Today'], [7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 90 days']], days)}</select></div>
+    <div class="grid"><div class="card"><div class="muted small">Usage (API-equivalent)</div><div class="stat">${money(u.total.cost)}</div><div class="small muted">not money charged if you use a Claude subscription</div></div>
+      <div class="card"><div class="muted small">Runs</div><div class="stat">${u.total.runs}</div><div class="small muted">${u.total.failed || 0} failed or timed out</div></div>
+      <div class="card"><div class="muted small">Average per run</div><div class="stat">${money(u.total.runs ? u.total.cost / u.total.runs : 0)}</div></div></div>
+    <h2>By agent</h2>${table('Agent', u.agents, r => `<a href="#/agent/${r.slug}">${esc(r.name)}</a> <span class="muted small">${esc(r.model)}${r.planning_runs ? ` · ${r.planning_runs} planning` : ''}</span>`)}
+    <h2>By project</h2>${table('Project', u.projects, r => r.slug ? `<a href="#/project/${r.slug}">${esc(r.name)}</a>` : esc(r.name))}
+    <h2>Most expensive issues</h2>${table('Issue', u.issues, r => `<a href="#/issue/${r.key}">${r.key}</a> ${esc(r.title)}`)}
+    <h2>By day</h2>${table('Day', u.daily, r => esc(r.day))}
+    <p class="small muted">Days are in ${esc(u.timezone)}. Set limits in <a href="#/settings">Settings</a>.</p>`;
+  $('#f-days').onchange = (e) => location.hash = '#/usage?days=' + e.target.value;
+};
+pages.usage.live = true;
+
+// ---------------- settings ----------------
+function settingInput(s, v) {
+  const id = `id="s-${s.key}" name="${s.key}"`;
+  if (s.type === 'textarea') return `<textarea ${id} rows="6">${esc(v)}</textarea>`;
+  if (s.type === 'select') return `<select ${id}>${opts(s.options, v)}</select>`;
+  if (s.type === 'bool') return `<select ${id}>${opts([['1', 'on'], ['0', 'off']], v)}</select>`;
+  if (s.type === 'multi') return `<div class="checks">${s.options.map(([o, l]) => `<label><input type="checkbox" name="${s.key}" value="${esc(o)}" ${v.split(',').includes(o) ? 'checked' : ''}> ${esc(l)}</label>`).join('')}</div>`;
+  if (s.type === 'int' || s.type === 'money') return `<input ${id} type="number" min="${s.min ?? 0}" ${s.max ? `max="${s.max}"` : ''} step="${s.type === 'int' ? 1 : 0.01}" value="${esc(v)}" required>`;
+  if (s.type === 'time') return `<input ${id} type="time" value="${esc(v)}">`;
+  return `<input ${id} value="${esc(v)}" ${s.type === 'model' ? 'list="models"' : s.type === 'timezone' ? 'list="zones"' : ''} ${s.type === 'url' ? 'type="url" placeholder="https://"' : ''} ${s.required ? 'required' : ''} spellcheck="false">`;
+}
+const settingDefault = (s) => {
+  const label = (o) => s.options?.find(([v]) => v === o)?.[1] ?? o;
+  return s.type === 'bool' ? (s.default === '1' ? 'on' : 'off') : s.type === 'multi' ? (s.default.split(',').length === s.options.length ? 'all' : s.default.split(',').map(label).join('; ')) : label(s.default) || 'empty';
+};
+
+pages.settings = async () => {
+  const [{ groups, settings: schema, serverTimezone }, values] = await Promise.all([api('GET', '/settings/schema'), api('GET', '/settings')]);
+  cache.settings = values; renderTeamState();
+  const field = (s) => `<div class="${['textarea', 'multi'].includes(s.type) ? 'full' : ''}"><label for="s-${s.key}">${esc(s.label)}${s.unit ? ` (${esc(s.unit)})` : ''}</label>${settingInput(s, values[s.key])}
+      <div class="small muted">${esc(s.help ?? '')}${values[s.key] !== s.default && s.type !== 'textarea' && !s.secret ? ` <button type="button" class="link" data-reset="${s.key}">Reset to ${esc(settingDefault(s))}</button>` : ''}</div></div>`;
+  const extra = {
+    notify: `<div class="row" style="margin-top:12px"><button type="button" id="desk"></button><button type="button" id="notify-test" ${values.notify_url ? '' : 'disabled'}>Send a test to the webhook</button></div>
+      <p class="small muted" id="desk-help"></p>`,
+  };
+  app.innerHTML = `<h1>Settings</h1><datalist id="zones">${(Intl.supportedValuesOf?.('timeZone') ?? []).map(z => `<option value="${z}">`).join('')}</datalist>
+    <form id="f" novalidate>${groups.map(g => `<section class="card setgroup"><h3>${esc(g.title)}</h3>${g.help ? `<p class="small muted">${esc(g.help)}</p>` : ''}
+      <div class="form wide">${schema.filter(s => s.group === g.id).map(field).join('')}</div>${extra[g.id] ?? ''}</section>`).join('')}
+      <div class="savebar hidden" id="savebar"><span>Unsaved changes</span><button type="button" id="discard">Discard</button><button class="primary">Save</button></div></form>
+    <section class="card setgroup"><h3>Setup check</h3><p class="small muted">Are the tools Foreman needs installed and signed in on the server?</p><button id="check">Check now</button><div id="check-out"></div></section>
+    <section class="card setgroup"><h3>Backup</h3><p class="small muted">Settings, projects, agents and recurring issues as one file. It leaves out issues, history and the webhook address. Restore it on a new installation with <code>npm run seed -- foreman-config.json</code>.</p><a class="btn" href="/api/export" download>Download configuration</a></section>`;
+  const tz = $('#s-timezone'); tz.placeholder = serverTimezone;
+
+  const f = $('#f');
+  const read = () => Object.fromEntries(schema.map(s => [s.key, s.type === 'multi' ? [...f.querySelectorAll(`[name="${s.key}"]:checked`)].map(x => x.value).join(',') : f.elements[s.key].value]));
+  const start = read();
+  const changed = () => { const now = read(); return Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== start[k])); };
+  const sync = () => $('#savebar').classList.toggle('hidden', !Object.keys(changed()).length);
+  f.oninput = sync; f.onchange = sync;
+  current.dirty = () => current.page === 'settings' && Object.keys(changed()).length > 0;
+  current.guard = () => !current.dirty() || confirm('Leave without saving your settings?');
+  $('#discard').onclick = () => { current.guard = null; route(); };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const bad = [...f.elements].find(x => x.willValidate && !x.checkValidity());
+    if (bad) { bad.reportValidity(); return; }
+    await act(() => api('PATCH', '/settings', changed()), 'Settings saved'); current.guard = null; route();
+  };
+  app.querySelectorAll('[data-reset]').forEach(b => b.onclick = async () => {
+    if (Object.keys(changed()).length) { toast('Save or discard your other changes first', true); return; }
+    await act(() => api('PATCH', '/settings', { [b.dataset.reset]: null }), 'Reset'); current.guard = null; route();
+  });
+
+  $('#notify-test').onclick = () => act(() => api('POST', '/notify/test'), 'Test sent').catch(() => {});
+  const desk = () => {
+    const on = deskOn(), denied = 'Notification' in window && Notification.permission === 'denied';
+    $('#desk').textContent = on ? 'Turn off desktop notifications here' : 'Turn on desktop notifications here';
+    $('#desk').disabled = !('Notification' in window) || denied;
+    $('#desk-help').textContent = !('Notification' in window) ? 'This browser doesn\'t support desktop notifications.' : denied ? 'Notifications are blocked for this site. Allow them in the browser\'s site settings.' : 'Desktop notifications apply to this browser only, and appear while Foreman is open but not in front.';
+  };
+  desk();
+  $('#desk').onclick = async () => {
+    if (deskOn()) localStorage.removeItem('desktop-notify');
+    else if (await Notification.requestPermission() === 'granted') { localStorage.setItem('desktop-notify', '1'); showDesktop({ event: 'test', title: 'Foreman notifications are on', text: 'You\'ll see approvals and problems here.', link: '#/settings' }); }
+    desk();
+  };
+  $('#check').onclick = async () => {
+    $('#check').disabled = true; $('#check-out').innerHTML = '<p class="muted small">Checking…</p>';
+    const r = await act(() => api('GET', '/check')).catch(() => []);
+    $('#check-out').innerHTML = r.map(c => `<div class="row small" style="margin-top:6px"><b class="${c.ok ? 'ok' : 'bad-t'}">${c.ok ? 'OK' : 'Problem'}</b> <b>${esc(c.name)}</b> <span class="muted">${esc(c.detail)}</span></div>`).join('');
+    $('#check').disabled = false;
+  };
+};
+
+// ---------------- desktop notifications ----------------
+const deskOn = () => 'Notification' in window && Notification.permission === 'granted' && localStorage.getItem('desktop-notify') === '1';
+async function showDesktop(n) {
+  const options = { body: n.text, icon: '/icons/icon-192.png', tag: `${n.event}:${n.title}`, data: { link: n.link } };
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (reg?.active) return reg.showNotification(n.title, options);
+  const w = new Notification(n.title, options); w.onclick = () => { window.focus(); location.hash = n.link; };
+}
+navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.open) location.hash = e.data.open; });
+
 // ---------------- router + live updates ----------------
+let shownHash = location.hash;
 async function route() {
+  if (current.guard && location.hash !== shownHash && !current.guard()) { history.replaceState(null, '', shownHash || '#/'); return; }
+  current.guard = current.dirty = null; shownHash = location.hash;
   if (current.cleanup) { current.cleanup(); current.cleanup = null; }
   const [path, query] = location.hash.replace(/^#/, '').split('?');
   const parts = path.split('/').filter(Boolean);
@@ -425,6 +585,7 @@ function connect() {
     liveRefresh();
   });
   es.addEventListener('activity', liveRefresh);
+  es.addEventListener('notify', (m) => { if (deskOn() && !document.hasFocus()) showDesktop(JSON.parse(m.data)).catch(() => {}); });
   es.onerror = () => { es.close(); dropped = true; $('#conn').classList.remove('hidden'); setTimeout(connect, 5000); };
 }
 
@@ -436,6 +597,7 @@ window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); show
 window.addEventListener('appinstalled', () => { showInstall(null); toast('Foreman is installed'); });
 $('#install').onclick = async () => { const p = installPrompt; if (!p) return; showInstall(null); await p.prompt(); };
 
+window.addEventListener('beforeunload', (e) => { if (current.dirty?.()) e.preventDefault(); });
 window.addEventListener('hashchange', route);
 loadCache().then(() => { route(); refreshBadge(); connect(); });
 setInterval(() => { if (current.page === 'overview' || current.page === 'agents') liveRefresh(); }, 30000);

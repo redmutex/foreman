@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --line: #2a2f3a; --text: #e6e8ec; --muted: #8b93a3;
   --accent: #f76707; --green: #37b24d; --red: #f03e3e; --yellow: #f59f00; --blue: #4dabf7; --purple: #9775fa;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -80,4 +81,10 @@ details summary { cursor: pointer; color: var(--muted); }
 .diffview .dhunk { color: var(--purple); } .diffview .dh { color: var(--muted); font-weight: 600; }
 .pr-open { color: var(--green); } .pr-merged { color: var(--purple); } .pr-closed { color: var(--red); }
 .t-merge { color: var(--purple); } .t-human_action, .t-external { color: var(--accent); }
+.setgroup { margin-bottom: 14px; } .setgroup .small.muted { margin-top: 4px; }
+.form.wide { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px 22px; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 18px; } .checks label { display: inline-flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 13px; color: var(--text); cursor: pointer; } .checks input { width: auto; }
+button.link { background: none; border: 0; padding: 0; color: var(--blue); font-size: inherit; } button.link:hover { text-decoration: underline; }
+.savebar { position: sticky; bottom: 14px; z-index: 4; display: flex; align-items: center; justify-content: flex-end; gap: 10px; background: var(--panel2); border: 1px solid var(--accent); border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; }
+.nums { margin-bottom: 4px; } .nums th:not(:first-child), .nums td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; width: 90px; }
 @media (max-width: 700px) { main { padding: 12px; } .board { grid-template-columns: repeat(6, 78vw); } }

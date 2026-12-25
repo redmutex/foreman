@@ -11,6 +11,13 @@ import * as ops from './lib/ops.mjs';
 import { active, cancelRun } from './lib/runner.mjs';
 import { startScheduler, tick } from './lib/scheduler.mjs';
 import { commitOnRemote } from './lib/workspace.mjs';
+import { SCHEMA, GROUPS, STATE_DEFAULTS, EFFORTS, MERGE_METHODS, normalizeSetting } from './lib/settings.mjs';
+import { gate, spentSince } from './lib/gate.mjs';
+import { dayStart, weekStart, offsetMs, timezone, toSql } from './lib/time.mjs';
+import { saveSchedule, rescheduleAll, fire } from './lib/schedules.mjs';
+import { sendWebhook } from './lib/notify.mjs';
+import { exportConfig } from './lib/portable.mjs';
+import { systemCheck } from './lib/check.mjs';
 
 const { httpError } = ops;
 const routes = [];
@@ -54,80 +61,149 @@ const slugify = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace
 
 // ---------- board API ----------
 route('GET', '/api/overview', () => {
-  const s = settings();
   return {
-    settings: s,
+    settings: settingsView(),
     running: all(`SELECT r.id, r.started_at, r.reason, a.slug AS agent, i.key AS issue, i.title FROM runs r JOIN agents a ON a.id = r.agent_id
                   LEFT JOIN issues i ON i.id = r.issue_id WHERE r.status = 'running' ORDER BY r.id`),
     counts: all("SELECT status, COUNT(*) n FROM issues GROUP BY status"),
     pendingApprovals: get("SELECT COUNT(*) n FROM approvals WHERE status = 'pending'").n,
     blocked: all(`SELECT i.key, i.title, a.slug AS agent FROM issues i LEFT JOIN agents a ON a.id = i.assignee_id WHERE status = 'blocked' ORDER BY i.updated_at DESC LIMIT 10`),
     cost: {
-      today: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM runs WHERE started_at >= date('now')"),
-      week: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM runs WHERE started_at >= date('now','-7 days')"),
+      today: spentSince(dayStart()),
+      week: spentSince(weekStart()),
     },
     activity: all('SELECT * FROM activity ORDER BY id DESC LIMIT 40'),
   };
 });
 
-route('GET', '/api/settings', () => settings());
+// The stored settings plus `gate`: why no new runs may start right now (working hours, spending limit), or null.
+const settingsView = () => ({ ...settings(), gate: gate() });
+route('GET', '/api/settings', () => settingsView());
+route('GET', '/api/settings/schema', () => ({ groups: GROUPS, settings: SCHEMA.map(({ pattern, ...s }) => s), serverTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone }));
 route('PATCH', '/api/settings', async (req) => {
   const b = await body(req);
-  const allowed = ['team_running', 'max_concurrent', 'run_timeout_min', 'paused_until', 'pause_reason', 'claude_token_file', 'org_name', 'issue_prefix', 'followup_min', 'merge_method'];
+  const next = {};
   for (const [k, v] of Object.entries(b)) {
-    if (!allowed.includes(k)) continue;
-    if (k === 'merge_method' && !['squash', 'merge', 'rebase'].includes(v)) throw ops.httpError(400, 'merge_method must be squash, merge or rebase');
-    setSetting(k, v);
+    try { next[k] = k in STATE_DEFAULTS ? String(v ?? STATE_DEFAULTS[k]) : normalizeSetting(k, v); }
+    catch (e) { throw httpError(400, e.message); }
   }
-  if ('team_running' in b) ops.logActivity('board', b.team_running === '1' || b.team_running === 1 ? 'started team' : 'paused team');
-  if (b.paused_until === '') ops.logActivity('board', 'cleared pause');
+  const changed = Object.keys(next).filter(k => next[k] !== setting(k));   // all valid: apply them together
+  for (const k of changed) setSetting(k, next[k]);
+  if (changed.includes('team_running')) ops.logActivity('board', next.team_running === '1' ? 'started team' : 'paused team');
+  if (next.paused_until === '') ops.logActivity('board', 'cleared pause');
+  const config = changed.filter(k => !(k in STATE_DEFAULTS));
+  if (config.length) ops.logActivity('board', 'changed settings', config.map(k => SCHEMA.find(s => s.key === k).label).join(', '));
+  if (changed.includes('timezone')) rescheduleAll();
   setTimeout(tick, 100);
-  return settings();
+  return settingsView();
+});
+route('GET', '/api/export', (req, params, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="foreman-config.json"' });
+  res.end(JSON.stringify(exportConfig(), null, 2) + '\n');
+  return SKIP;
+});
+route('GET', '/api/check', () => systemCheck());
+route('POST', '/api/notify/test', async () => {
+  if (!setting('notify_url')) throw httpError(400, 'save a webhook address first');
+  try { await sendWebhook({ event: 'test', title: 'Foreman test notification', text: 'Notifications from Foreman work.', link: '#/settings' }); }
+  catch (e) { throw httpError(502, e.message); }
+  return { ok: true };
+});
+
+route('GET', '/api/usage', (req) => {
+  const days = Math.min(Math.max(Number(new URL(req.url, 'http://x').searchParams.get('days')) || 7, 1), 366);
+  const since = toSql(dayStart(days - 1));
+  const sums = 'COUNT(*) AS runs, COALESCE(SUM(r.cost_usd), 0) AS cost, COALESCE(SUM(r.output_tokens), 0) AS output_tokens, SUM(r.status IN (\'failed\', \'timeout\')) AS failed';
+  const by = (select, join, group) => all(`SELECT ${select}, ${sums} FROM runs r ${join} WHERE r.started_at >= ? GROUP BY ${group} ORDER BY cost DESC`, since);
+  return {
+    days, timezone: timezone(), total: all(`SELECT ${sums} FROM runs r WHERE r.started_at >= ?`, since)[0],
+    agents: by('a.slug, a.name, a.model, SUM(r.issue_id IS NULL) AS planning_runs', 'JOIN agents a ON a.id = r.agent_id', 'a.id'),
+    projects: by("p.slug, COALESCE(p.name, 'No project') AS name", 'LEFT JOIN issues i ON i.id = r.issue_id LEFT JOIN projects p ON p.id = i.project_id', 'p.id'),
+    issues: by('i.key, i.title', 'JOIN issues i ON i.id = r.issue_id', 'i.id').slice(0, 10),
+    daily: all(`SELECT date(r.started_at, ?) AS day, ${sums} FROM runs r WHERE r.started_at >= ? GROUP BY day ORDER BY day DESC`, `${offsetMs(new Date()) / 60e3} minutes`, since),
+  };
+});
+
+const scheduleSql = `SELECT s.*, p.name AS project, p.status AS project_status, a.slug AS assignee, i.key AS last_issue, i.status AS last_status FROM schedules s
+                     LEFT JOIN projects p ON p.id = s.project_id LEFT JOIN agents a ON a.id = s.assignee_id LEFT JOIN issues i ON i.id = s.last_issue_id`;
+const scheduleOr404 = (id) => get('SELECT * FROM schedules WHERE id = ?', Number(id)) ?? (() => { throw httpError(404, 'recurring issue not found'); })();
+const scheduleBody = async (req) => { const b = await body(req); if ('project_id' in b) b.project_id = projectId(b.project_id); if ('assignee_id' in b) b.assignee_id = agentId(b.assignee_id); return b; };
+route('GET', '/api/schedules', () => ({ timezone: timezone(), list: all(`${scheduleSql} ORDER BY s.active DESC, s.next_run_at`) }));
+route('POST', '/api/schedules', async (req) => { const s = saveSchedule(null, await scheduleBody(req)); ops.logActivity('board', 'added recurring issue', s.title); return s; });
+route('PATCH', '/api/schedules/:id', async (req, { id }) => { scheduleOr404(id); const s = saveSchedule(Number(id), await scheduleBody(req)); ops.logActivity('board', 'updated recurring issue', s.title); return s; });
+route('DELETE', '/api/schedules/:id', (req, { id }) => { const s = scheduleOr404(id); run('DELETE FROM schedules WHERE id = ?', s.id); ops.logActivity('board', 'removed recurring issue', s.title); return { ok: true }; });
+route('POST', '/api/schedules/:id/run', (req, { id }) => {
+  const issue = fire(scheduleOr404(id));
+  if (!issue) throw httpError(409, 'the previous issue is still open');
+  setTimeout(tick, 100);
+  return issue;
 });
 
 route('GET', '/api/projects', () => all(`SELECT p.*, (SELECT COUNT(*) FROM issues i WHERE i.project_id = p.id AND i.status NOT IN ('done','cancelled')) AS open_issues
                                          FROM projects p ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id`));
+function checkProject(b) {
+  if (b.merge_method && !MERGE_METHODS.includes(b.merge_method)) throw httpError(400, `merge method must be one of ${MERGE_METHODS.join(', ')}`);
+  if (b.status && !['active', 'paused', 'archived'].includes(b.status)) throw httpError(400, 'status must be active, paused or archived');
+}
 route('POST', '/api/projects', async (req) => {
   const b = await body(req);
   if (!b.name) throw httpError(400, 'name is required');
   const slug = b.slug ? slugify(b.slug) : slugify(b.name);
-  run(`INSERT INTO projects (slug, name, repo_url, default_branch, status, description, goals, require_main_approval) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    slug, b.name, b.repo_url || null, b.default_branch || 'main', b.status || 'active', b.description || '', b.goals || '', b.require_main_approval === false || b.require_main_approval === 0 ? 0 : 1);
+  checkProject(b);
+  run(`INSERT INTO projects (slug, name, repo_url, default_branch, status, description, goals, instructions, merge_method, require_main_approval) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    slug, b.name, b.repo_url || null, b.default_branch || 'main', b.status || 'active', b.description || '', b.goals || '', b.instructions || '', b.merge_method || '', b.require_main_approval === false || b.require_main_approval === 0 ? 0 : 1);
   ops.logActivity('board', 'created project', b.name);
   return projectBySlug(slug);
 });
 route('PATCH', '/api/projects/:id', async (req, { id }) => {
   const b = await body(req);
   const cur = get('SELECT * FROM projects WHERE id = ?', Number(id)); if (!cur) throw httpError(404, 'project not found');
+  checkProject(b);
   const f = {};
-  for (const k of ['name', 'repo_url', 'default_branch', 'status', 'description', 'goals', 'require_main_approval']) if (b[k] !== undefined) f[k] = k === 'require_main_approval' ? (b[k] ? 1 : 0) : b[k];
+  for (const k of ['name', 'repo_url', 'default_branch', 'status', 'description', 'goals', 'instructions', 'merge_method', 'require_main_approval']) if (b[k] !== undefined) f[k] = k === 'require_main_approval' ? (b[k] ? 1 : 0) : b[k];
   if (Object.keys(f).length) run(`UPDATE projects SET ${Object.keys(f).map(k => k + ' = ?').join(', ')}, updated_at = datetime('now') WHERE id = ?`, ...Object.values(f), cur.id);
   ops.logActivity('board', 'updated project', `${cur.name}: ${Object.keys(f).join(', ')}`);
   return get('SELECT * FROM projects WHERE id = ?', cur.id);
 });
 
-route('GET', '/api/agents', () => all(`SELECT a.*, b.slug AS reports_to_slug,
+route('GET', '/api/agents', () => { const today = toSql(dayStart()); return all(`SELECT a.*, b.slug AS reports_to_slug,
+     (SELECT COALESCE(SUM(cost_usd),0) FROM runs r WHERE r.agent_id = a.id AND r.started_at >= ?) AS cost_today,
      (SELECT COUNT(*) FROM issues i WHERE i.assignee_id = a.id AND i.status IN ('todo','in_progress','in_review','blocked')) AS open_issues,
      (SELECT COALESCE(SUM(cost_usd),0) FROM runs r WHERE r.agent_id = a.id AND r.started_at >= date('now','-7 days')) AS cost_week,
      (SELECT id FROM runs r WHERE r.agent_id = a.id AND r.status = 'running') AS running_run
-     FROM agents a LEFT JOIN agents b ON b.id = a.reports_to ORDER BY a.id`));
+     FROM agents a LEFT JOIN agents b ON b.id = a.reports_to ORDER BY a.id`, today); });
+// Validates and converts the agent fields present in b.
+function agentFields(b) {
+  const f = {};
+  const number = (k, label, min, max, whole = true) => {
+    if (b[k] === undefined) return;
+    const n = Number(b[k] === '' || b[k] === null ? 0 : b[k]);
+    if (!Number.isFinite(n) || (whole && !Number.isInteger(n)) || n < min || n > max) throw httpError(400, `${label} must be ${whole ? 'a whole number' : 'an amount'} between ${min} and ${max}`);
+    f[k] = n;
+  };
+  for (const k of ['name', 'title', 'instructions', 'disallowed_tools']) if (b[k] !== undefined) f[k] = String(b[k] ?? '');
+  if (f.name !== undefined && !f.name.trim()) throw httpError(400, 'name is required');
+  if (b.model !== undefined) { try { f.model = normalizeSetting('default_model', b.model); } catch { throw httpError(400, 'model must be an alias (opus, sonnet, haiku) or a full model name'); } }
+  if (b.effort !== undefined) { f.effort = b.effort || ''; if (f.effort && !EFFORTS.includes(f.effort)) throw httpError(400, `effort must be one of ${EFFORTS.join(', ')}`); }
+  number('heartbeat_min', 'heartbeat', 1, 100000); number('run_timeout_min', 'run time limit', 0, 720); number('daily_budget', 'daily limit', 0, 1e6, false);
+  for (const k of ['can_plan', 'active']) if (b[k] !== undefined) f[k] = b[k] ? 1 : 0;
+  if (b.reports_to !== undefined) f.reports_to = agentId(b.reports_to);
+  return f;
+}
 route('POST', '/api/agents', async (req) => {
   const b = await body(req);
   if (!b.name) throw httpError(400, 'name is required');
-  const slug = b.slug ? slugify(b.slug) : slugify(b.name);
-  run(`INSERT INTO agents (slug, name, title, model, instructions, heartbeat_min, can_plan, reports_to, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    slug, b.name, b.title || '', b.model || 'sonnet', b.instructions || '', Number(b.heartbeat_min) || 60, b.can_plan ? 1 : 0, agentId(b.reports_to) ?? null, b.active === false ? 0 : 1);
-  ops.logActivity('board', 'hired agent', `${slug} (${b.title || b.name})`);
-  return agentBySlug(slug);
+  const f = { slug: slugify(b.slug || b.name), model: setting('default_model'), ...agentFields(b) };
+  if (!f.slug) throw httpError(400, 'the slug needs letters or digits');
+  if (agentBySlug(f.slug)) throw httpError(409, `there is already an agent called ${f.slug}`);
+  run(`INSERT INTO agents (${Object.keys(f).join(', ')}) VALUES (${Object.keys(f).map(() => '?').join(', ')})`, ...Object.values(f));
+  ops.logActivity('board', 'hired agent', `${f.slug} (${f.title || f.name})`);
+  return agentBySlug(f.slug);
 });
 route('PATCH', '/api/agents/:id', async (req, { id }) => {
-  const b = await body(req);
   const cur = get('SELECT * FROM agents WHERE id = ?', Number(id)); if (!cur) throw httpError(404, 'agent not found');
-  const f = {};
-  for (const k of ['name', 'title', 'model', 'instructions', 'heartbeat_min', 'can_plan', 'active', 'reports_to']) {
-    if (b[k] === undefined) continue;
-    f[k] = ['can_plan', 'active'].includes(k) ? (b[k] ? 1 : 0) : k === 'heartbeat_min' ? Number(b[k]) : k === 'reports_to' ? agentId(b[k]) : b[k];
-  }
+  const f = agentFields(await body(req));
+  if (f.reports_to === cur.id) throw httpError(400, 'an agent can\'t report to itself');
   if (Object.keys(f).length) run(`UPDATE agents SET ${Object.keys(f).map(k => k + ' = ?').join(', ')} WHERE id = ?`, ...Object.values(f), cur.id);
   ops.logActivity('board', 'updated agent', `${cur.slug}: ${Object.keys(f).join(', ')}`);
   return get('SELECT * FROM agents WHERE id = ?', cur.id);
@@ -210,13 +286,25 @@ route('GET', '/api/approvals', (req) => {
   return all(`SELECT ap.*, a.slug AS agent, i.key AS issue, i.title AS issue_title FROM approvals ap LEFT JOIN agents a ON a.id = ap.agent_id
               LEFT JOIN issues i ON i.id = ap.issue_id ${st ? 'WHERE ap.status = ?' : ''} ORDER BY CASE ap.status WHEN 'pending' THEN 0 ELSE 1 END, ap.id DESC LIMIT 200`, ...(st ? [st] : []));
 });
+// Leaves the approval pending, so the board can approve once CI is green.
+async function requireChecks(url) {
+  let p;
+  try { p = await prInfo(url, { fresh: true }); } catch (e) { throw httpError(502, `could not read the checks of ${url}: ${String(e.stderr || e.message).trim().slice(0, 300)}`); }
+  if (p.state !== 'OPEN') return;
+  if (p.checksFailed.length) throw httpError(409, `Not approved: checks are failing (${p.checksFailed.join(', ')}). You can turn this rule off in Settings.`);
+  if (p.checksPending.length) throw httpError(409, `Not approved yet: checks are still running (${p.checksPending.join(', ')}). Try again when they finish.`);
+}
 route('POST', '/api/approvals/:id/approve', async (req, { id }) => {
   const b = await body(req);
   const a = get('SELECT * FROM approvals WHERE id = ?', Number(id));
   ops.checkDecision(a, true, b.note);
   // Merge approvals: Foreman merges the PR itself (pinned to the reviewed commit) before waking the agent.
   let mergeResult = null;
-  if (a.type === 'merge' && a.pr_url) mergeResult = await mergeApprovedPr(a.pr_url, a.pr_head, setting('merge_method') || 'squash');
+  if (a.type === 'merge' && a.pr_url) {
+    if (setting('merge_requires_checks') === '1') await requireChecks(a.pr_url);
+    const project = get('SELECT p.merge_method FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?', a.issue_id);
+    mergeResult = await mergeApprovedPr(a.pr_url, a.pr_head, project?.merge_method || setting('merge_method') || 'squash', { deleteBranch: setting('delete_merged_branch') === '1' });
+  }
   const r = ops.decideApproval(Number(id), true, b.note, mergeResult);
   setTimeout(tick, 100);
   return { ...r, merge: mergeResult };
