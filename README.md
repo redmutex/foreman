@@ -108,6 +108,14 @@ Set them in `seed.json` under `settings`, or with `PATCH /api/settings`.
 - **Runs:** a live log of every Claude run (assistant text, tool calls, results), with a cancel button.
 - **Approvals:** what the team is waiting on you for. Merge requests show the pull request (files, colored diff, CI checks, conflicts, warnings) and merge on approval; other requests take your answer.
 
+### Install it as a desktop app
+
+The dashboard is a progressive web app, so it can run in its own window with its own icon. Chrome and Edge: click **Install app** in the header, or the install icon in the address bar. Safari on macOS: *File → Add to Dock*.
+
+- The app icon shows the number of pending approvals where the browser supports badges.
+- Browsers only allow installing from `https://` or from `localhost`, so put remote servers behind an HTTPS reverse proxy. HTTP Basic auth works; the app asks for the login when it needs it.
+- It needs a connection to the server. Offline you get a page that reloads itself once Foreman is reachable again.
+
 ## Security model: read this
 
 - Agents run Claude Code with **`--dangerously-skip-permissions`** inside their worktree, **as the user running Foreman**. They can run any command that user can.

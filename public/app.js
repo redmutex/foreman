@@ -409,9 +409,15 @@ function liveRefresh() {
 async function refreshBadge() {
   const list = await api('GET', '/approvals?status=pending').catch(() => []);
   const b = $('#appr-badge'); b.textContent = list.length; b.classList.toggle('hidden', !list.length);
+  if (navigator.setAppBadge) (list.length ? navigator.setAppBadge(list.length) : navigator.clearAppBadge()).catch(() => {}); // app icon badge when installed
 }
+let dropped = false;
 function connect() {
   const es = new EventSource('/api/stream');
+  es.onopen = () => {
+    $('#conn').classList.add('hidden');
+    if (dropped) { dropped = false; loadCache().catch(() => {}); refreshBadge(); liveRefresh(); } // catch up after sleep or a restart
+  };
   es.addEventListener('changed', async (m) => {
     const d = JSON.parse(m.data);
     if (d.what === 'approvals') refreshBadge();
@@ -419,8 +425,16 @@ function connect() {
     liveRefresh();
   });
   es.addEventListener('activity', liveRefresh);
-  es.onerror = () => { es.close(); setTimeout(connect, 5000); };
+  es.onerror = () => { es.close(); dropped = true; $('#conn').classList.remove('hidden'); setTimeout(connect, 5000); };
 }
+
+// ---------------- installable app (PWA) ----------------
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(e => console.warn('service worker:', e.message));
+let installPrompt = null;
+const showInstall = (e) => { installPrompt = e; $('#install').classList.toggle('hidden', !e); };
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); showInstall(e); });
+window.addEventListener('appinstalled', () => { showInstall(null); toast('Foreman is installed'); });
+$('#install').onclick = async () => { const p = installPrompt; if (!p) return; showInstall(null); await p.prompt(); };
 
 window.addEventListener('hashchange', route);
 loadCache().then(() => { route(); refreshBadge(); connect(); });

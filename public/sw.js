@@ -1,0 +1,15 @@
+// Foreman service worker. It only provides an offline page: the dashboard is live data, so nothing else is cached.
+// When online, page loads are left entirely to the browser, so HTTP Basic auth prompts keep working.
+const CACHE = 'foreman-offline-v1';
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE).then(c => c.add('/offline.html')).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', (e) => {
+  if (e.request.mode === 'navigate' && !navigator.onLine) {
+    e.respondWith(fetch(e.request).catch(() => caches.match('/offline.html')));
+  }
+});

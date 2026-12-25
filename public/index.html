@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Foreman</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23d9480f'/><text x='16' y='23' font-size='19' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'>F</text></svg>">
+<meta name="description" content="Dashboard for your autonomous team of Claude Code agents">
+<meta name="theme-color" content="#171a21">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<!-- use-credentials: without it the manifest request carries no Basic auth and gets a 401 -->
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -18,6 +23,8 @@
     <a href="#/runs">Runs</a>
     <a href="#/approvals">Approvals <span id="appr-badge" class="badge hidden"></span></a>
   </nav>
+  <span id="conn" class="pill warn-t hidden">Reconnecting…</span>
+  <button id="install" class="hidden" title="Install Foreman as an app on this computer">Install app</button>
   <div id="team-state"></div>
 </header>
 <main id="app"><p class="muted">Loading…</p></main>
